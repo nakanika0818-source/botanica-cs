@@ -31,9 +31,11 @@
 ### 1.2 ログインとセッション
 
 - **顧客:** 顧客チャット画面で Supabase Auth の匿名ログイン（`signInAnonymously()`）をしてから、APIを呼びます。匿名ユーザーのユーザーIDが `conversations.customer_user_id` になります。
+  - 会話の作成（3.1）だけは、有効なセッションがなければサーバーが匿名ログインし、発行したセッションを Cookie（`@supabase/ssr` と同じ形式）で返します。画面が先にログインしていなくても会話を始められます。
 - **担当者:** Supabase Auth で通常のログイン（匿名ではない）をします。
 - **同じセッションを使う:** ブラウザでは `@supabase/ssr` の `createBrowserClient` を使います。APIは Cookie に入ったそのセッションを、Realtime はそのクライアントをそのまま使います。APIのために別のトークンや Cookie を作ることはしません。
 - サーバーは `createServerClient` で Cookie からセッションを読みます。本人の確認には `supabase.auth.getUser()` を使い、改ざんされていないことを Supabase に確かめます。
+  - セッションを読むときの環境変数は、ブラウザと同じ `NEXT_PUBLIC_SUPABASE_URL` と `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` です。`NEXT_PUBLIC_SUPABASE_URL` がサーバー用の `SUPABASE_URL` と別のプロジェクトなら、エラーにします。
 
 ### 1.3 送信者と権限はサーバーが決める（重要）
 
@@ -74,6 +76,7 @@
 | 404 | `not_found` | 会話が存在しない |
 | 409 | `invalid_status` | 今の状態ではその操作ができない |
 | 500 | `internal_error` | サーバー側のエラー |
+| 503 | `ai_reply_failed` | 顧客メッセージは保存できたが、AIの返信を作成・保存できなかった（3.4） |
 
 ## 2. 状態の移り変わり
 
@@ -91,19 +94,22 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `POST /api/conversations`
 
-- 認証: 匿名ログインした顧客のセッションが必要です。匿名ではないユーザーは `403` になります。
+- 認証: 匿名ログインした顧客のセッションを使います。
+  - 有効なセッションがなければ、サーバーが匿名ログインし、発行したセッションを `Set-Cookie` で返します。セッションがあれば、それをそのまま使います（新しいユーザーは作りません）。
+  - 匿名ではないユーザー（担当者など）は `403` になり、会話は作りません。
+  - 匿名ログインできなかったとき（匿名ログインが無効など）は `401`、Supabase Auth の障害のときは `500` です。どちらも会話は作りません。
 - 入力（`CreateConversationRequest`）
 
 ```json
 { "first_message": "注文した鉢植えがまだ届きません" }
 ```
 
-`first_message` は省略できます。
+**初回版では `first_message` に対応していません。** 送られた場合は `400 invalid_request` を返し、ログインも会話の作成もしません。本文は空か `{}` で送り、最初のメッセージは会話を作ってから `POST /api/conversations/{id}/messages`（3.4）で送ってください。
 
 - サーバーの動き
-  - `customer_user_id` にセッションのユーザーIDを、`status` に `ai_handling` を入れて会話を作ります。
-  - `first_message` があるときは、そのメッセージを顧客として保存してからAIの返信を作ります。両方を `messages` に入れて返します。
-- 出力: `201 Created`（`CreateConversationResponse`）
+  - `customer_user_id` にセッションのユーザーIDを、`status` に `ai_handling` を入れて会話を作ります。本文に `customer_user_id`、`status`、`category` などが入っていても使いません。
+  - 会話の保存に失敗したときは `500 internal_error` を返し、会話は返しません。匿名ログインはできているので、セッションの Cookie は返ります（再試行すると同じユーザーで作ります）。
+- 出力: `201 Created`（`CreateConversationResponse`）。初回版では `messages` は常に空の配列です。
 
 ```json
 {
@@ -111,10 +117,7 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
     "id": "uuid", "customer_user_id": "anon-user-uuid", "status": "ai_handling",
     "assigned_operator_id": null, "category": null, "created_at": "…"
   },
-  "messages": [
-    { "id": "uuid", "conversation_id": "uuid", "sender_type": "customer", "sender_id": "anon-user-uuid", "content": "注文した鉢植えがまだ届きません", "created_at": "…" },
-    { "id": "uuid", "conversation_id": "uuid", "sender_type": "ai", "sender_id": null, "content": "ご不便をおかけしております…", "created_at": "…" }
-  ]
+  "messages": []
 }
 ```
 
@@ -174,6 +177,23 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
   - 担当者が送れるのは、自分が `assigned_operator_id` になっている `operator_handling` の会話だけです。それ以外は `409` か `403` を返します。
   - 顧客が `ai_handling` の会話に送ったときは、AIの返信を作って `ai_reply` に入れます。AIが引き継ぎを判断したときは、会話を `waiting_operator` に変えます。
   - 顧客が `waiting_operator` か `operator_handling` の会話に送ったときは、保存だけします（`ai_reply` は `null`）。
+  - 確認と保存は、DB関数（`supabase/chat_message_functions.sql`）の中で1つのトランザクションとして行います。どちらの関数も会話の行を `FOR UPDATE` でロックするので、担当者の「対応完了」とは順番に処理され、完了した会話には保存されません。
+    - `chat_insert_customer_message`: 会話の所有者と状態の確認と、顧客メッセージの保存
+    - `chat_save_ai_reply`: 会話がまだ `ai_handling` かの確認と、AIの返信の保存。引き継ぎのときは `waiting_operator` への変更も同時に行い、片方が失敗すれば両方取り消されます
+    - AIの返信の生成（Claude の呼び出し）は、2つの関数の間、トランザクションの外で行います。
+    - どちらの関数も `service_role` だけが実行でき、ブラウザ（`anon`・`authenticated`）からは実行できません。
+  - AIの返信を作っている間に、担当者の操作などで会話が `ai_handling` でなくなったときは、その状態を上書きせず、AIの返信も保存しません（`201`、`ai_reply` は `null`、`conversation` は最新の状態）。
+  - `category` は、まだ `null` のときだけ、AIが判定した分類を入れます。
+  - 途中で失敗したときに保存されているもの
+
+    | 失敗した場所 | 保存されているもの | 応答 |
+    | --- | --- | --- |
+    | 顧客メッセージの保存 | なし | `500 internal_error` |
+    | AIの返信の作成（FAQが取れない など） | 顧客メッセージだけ。会話は `ai_handling` のまま | `503 ai_reply_failed` |
+    | AIの返信の保存（引き継ぎでの状態の変更を含む） | 顧客メッセージだけ。返信の保存と状態の変更は取り消され、会話は `ai_handling` のまま | `503 ai_reply_failed` |
+
+    `ai_reply_failed` のときは、顧客メッセージは保存済みです（Realtime でも届きます）。画面は同じ内容を自動で送り直さず、エラーの `message` を表示してください。
+  - 初回版のこのAPIは、顧客の送信だけを扱います。担当者の送信は次の工程で追加します（それまでは、会話の顧客本人でなければ `403`）。
 - 出力: `201 Created`（`SendMessageResponse`）
 
 ```json
@@ -204,3 +224,26 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
   - `ai_handling` と `waiting_operator` の会話は、どの担当者でも完了できます。
   - すでに `closed` なら `409 invalid_status` を返します。
 - 出力: `200 OK`（`ConversationActionResponse`）
+
+## 4. AIの返信と引き継ぎの判定（仮実装）
+
+`src/lib/support/` にあります。料金のかかるAPIは呼ばず、決まったルールで判定します。
+
+- FAQは案件4の Supabase の `public.faqs`（`faq_number`、`category`、`question`、`answer`）だけを根拠にします。サーバーが `faq_number` 順に読み取ります。
+  - `faqs` を読めるのは `service_role` だけです。サーバー専用の環境変数 `SUPABASE_URL` と `SUPABASE_SECRET_KEY` で接続します（`NEXT_PUBLIC_` は付けません）。`faqs` の RLS と権限は変えません。
+  - FAQが取得できないときや0件のときは、返信を作らずにエラー（`FaqUnavailableError`）にします。APIは AIの返信を保存せず `500 internal_error` を返します。
+- `createAiReply(content)` が `{ content, handoff, category }` を返します。APIは `content` をAIのメッセージとして保存し、`handoff` が true なら会話を `waiting_operator` に変え、`category` が null でなければ `conversations.category` に入れます。
+- 判定は次の3つです。
+  - **FAQで案内:** FAQに根拠がある一般的な質問（例: 返品の条件、送料）。FAQの回答をそのまま返します。
+  - **担当者へ引き継ぎ:** 個別の注文の返品・配送状況・変更、在庫数、破損や肌トラブル、担当者を希望された場合、FAQで解決できないサポートの質問。
+  - **対象外:** 株価など、ボタニカのサポートと関係のない質問。推測では答えず、対象外であることを伝えます（引き継ぎはしません）。
+- 在庫数や個別の配送状況は、FAQから推測して答えません。
+- 返信文を作る部分（`ReplyGenerator`）は差し替えられます。判定の結果は変えず、FAQの回答だけを根拠にします。
+  - サーバー専用の環境変数 `ANTHROPIC_API_KEY` と `CLAUDE_MODEL` の両方があるときは、Claude で文面を整えます（`ClaudeReplyGenerator`）。どちらかがなければ定型文だけを使います。
+  - Claude を呼ぶのは「FAQで案内」のときだけです。渡すのは選ばれたFAQの質問と回答だけで、顧客の入力原文や注文番号は送りません。
+  - 引き継ぎと対象外は、Claude を呼ばずに定型文を返します。
+  - Claude が失敗したとき（通信エラー、拒否、途中で切れた、空の応答、FAQにない数字が入った）は、FAQの回答原文を返します。
+- テスト用の設定 `AI_REPLY_MODE=faq_original`（サーバー専用の環境変数）
+  - これを指定すると、APIキーがあっても Claude を呼ばず、「FAQで案内」のときはFAQの回答原文をそのまま返します。引き継ぎと対象外は、いつもの定型文です。
+  - 結合テストなど、Claude の料金をかけずに実際の保存まで確かめたいときに、そのテストで起動するサーバーにだけ指定します（例: `AI_REPLY_MODE=faq_original npx next start`）。`.env.local` や本番の環境変数には入れないでください。
+  - 指定しないとき（通常）は、`ANTHROPIC_API_KEY` と `CLAUDE_MODEL` があれば Claude で、なければ定型文で返信します。
