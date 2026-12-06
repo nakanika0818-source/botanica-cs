@@ -1,93 +1,60 @@
 /**
- * FAQ（教材 case4-faq.csv）の読み込み。サーバー側だけで使う。
- * FAQ の内容はCSVだけを根拠にし、コードの中で回答文を作り足さない。
+ * FAQの型と、取得した行の検証。
+ * FAQの内容は Supabase の public.faqs だけを根拠にし、コードの中で回答文を作り足さない。
+ * 取得は faq-source.ts（サーバー専用）で行う。
  */
-import { readFileSync } from "node:fs";
-import path from "node:path";
 
+/** public.faqs の1行のうち、回答に使う列（プロパティ名は列名と同じ） */
 export interface FaqEntry {
-  /** CSV の「番号」 */
-  id: number;
-  /** CSV の「カテゴリ」（在庫 / 配送 / 返品 / 商品質問 / その他） */
+  faq_number: number;
+  /** 在庫 / 配送 / 返品 / 商品質問 / その他 */
   category: string;
   question: string;
   answer: string;
 }
 
-/** 既定のFAQファイル（プロジェクト直下の data/case4-faq.csv） */
-export const DEFAULT_FAQ_PATH = path.join(process.cwd(), "data", "case4-faq.csv");
-
-const EXPECTED_HEADER = ["番号", "カテゴリ", "質問", "回答"];
-
-/** ダブルクォート（"" のエスケープ、セル内の改行・カンマ）に対応したCSVの読み取り */
-function parseCsvRows(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
-  const src = text.replace(/^﻿/, "");
-
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (src[i + 1] === '"') {
-          cell += '"';
-          i++;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        cell += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ",") {
-      row.push(cell);
-      cell = "";
-    } else if (ch === "\n" || ch === "\r") {
-      if (ch === "\r" && src[i + 1] === "\n") i++;
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else {
-      cell += ch;
-    }
+/** FAQが取得できない、または空のときのエラー。このときは回答を作らない */
+export class FaqUnavailableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "FaqUnavailableError";
   }
-  if (inQuotes) throw new Error("FAQ CSV: クォートが閉じられていません");
-  if (cell !== "" || row.length > 0) {
-    row.push(cell);
-    rows.push(row);
-  }
-  return rows.filter((r) => r.some((c) => c.trim() !== ""));
 }
 
-/** CSVの文字列を FaqEntry の配列にする。形式が想定と違えば例外を投げる */
-export function parseFaqCsv(text: string): FaqEntry[] {
-  const [header, ...body] = parseCsvRows(text);
-  if (!header || EXPECTED_HEADER.some((h, i) => header[i]?.trim() !== h)) {
-    throw new Error(`FAQ CSV: 見出しが ${EXPECTED_HEADER.join(",")} ではありません`);
-  }
-  return body.map((cols, idx) => {
-    if (cols.length !== EXPECTED_HEADER.length) {
-      throw new Error(`FAQ CSV: ${idx + 2}行目の列数が ${cols.length} です`);
+function isNonBlankString(v: unknown): v is string {
+  return typeof v === "string" && v.trim() !== "";
+}
+
+/**
+ * 取得した行を検証し、faq_number の小さい順に並べて返す。
+ * 0件、形の違う行、faq_number の重複があれば FaqUnavailableError を投げる。
+ */
+export function toFaqEntries(rows: unknown): FaqEntry[] {
+  if (!Array.isArray(rows)) throw new FaqUnavailableError("FAQの取得結果が配列ではありません");
+  if (rows.length === 0) throw new FaqUnavailableError("FAQが登録されていません");
+
+  const seen = new Set<number>();
+  const entries = rows.map((row: unknown, i): FaqEntry => {
+    const r = (row ?? {}) as Record<string, unknown>;
+    const n = r.faq_number;
+    if (
+      typeof n !== "number" ||
+      !Number.isInteger(n) ||
+      n <= 0 ||
+      !isNonBlankString(r.category) ||
+      !isNonBlankString(r.question) ||
+      !isNonBlankString(r.answer)
+    ) {
+      throw new FaqUnavailableError(`FAQの${i + 1}件目の形が正しくありません`);
     }
-    const [id, category, question, answer] = cols.map((c) => c.trim());
-    const num = Number(id);
-    if (!Number.isInteger(num) || !category || !question || !answer) {
-      throw new Error(`FAQ CSV: ${idx + 2}行目に空の項目か不正な番号があります`);
-    }
-    return { id: num, category, question, answer };
+    if (seen.has(n)) throw new FaqUnavailableError(`faq_number ${n} が重複しています`);
+    seen.add(n);
+    return {
+      faq_number: n,
+      category: r.category.trim(),
+      question: r.question.trim(),
+      answer: r.answer.trim(),
+    };
   });
-}
-
-let cache: { path: string; entries: FaqEntry[] } | null = null;
-
-/** FAQを読み込む（同じパスは2回目からキャッシュを返す） */
-export function loadFaq(filePath: string = DEFAULT_FAQ_PATH): FaqEntry[] {
-  if (cache?.path === filePath) return cache.entries;
-  const entries = parseFaqCsv(readFileSync(filePath, "utf8"));
-  cache = { path: filePath, entries };
-  return entries;
+  return entries.sort((a, b) => a.faq_number - b.faq_number);
 }

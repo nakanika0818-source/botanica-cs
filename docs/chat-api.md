@@ -209,7 +209,9 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `src/lib/support/` にあります。料金のかかるAPIは呼ばず、決まったルールで判定します。
 
-- FAQは教材の `data/case4-faq.csv` だけを根拠にします。
+- FAQは案件4の Supabase の `public.faqs`（`faq_number`、`category`、`question`、`answer`）だけを根拠にします。サーバーが `faq_number` 順に読み取ります。
+  - `faqs` を読めるのは `service_role` だけです。サーバー専用の環境変数 `SUPABASE_URL` と `SUPABASE_SECRET_KEY` で接続します（`NEXT_PUBLIC_` は付けません）。`faqs` の RLS と権限は変えません。
+  - FAQが取得できないときや0件のときは、返信を作らずにエラー（`FaqUnavailableError`）にします。APIは AIの返信を保存せず `500 internal_error` を返します。
 - `createAiReply(content)` が `{ content, handoff, category }` を返します。APIは `content` をAIのメッセージとして保存し、`handoff` が true なら会話を `waiting_operator` に変え、`category` が null でなければ `conversations.category` に入れます。
 - 判定は次の3つです。
   - **FAQで案内:** FAQに根拠がある一般的な質問（例: 返品の条件、送料）。FAQの回答をそのまま返します。

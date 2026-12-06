@@ -6,8 +6,11 @@
  * - content を messages に sender_type "ai"、sender_id null で保存する
  * - handoff が true なら、conversations.status を waiting_operator に変える
  * - category を conversations.category に入れる（null なら変えない）
+ * - FaqUnavailableError が投げられたら、AIの返信を保存せず 500 internal_error を返す
  */
-import { loadFaq, type FaqEntry } from "./faq";
+import "server-only";
+import { FaqUnavailableError, type FaqEntry } from "./faq";
+import { fetchFaqs } from "./faq-source";
 import { TemplateReplyGenerator, type ReplyGenerator } from "./reply-generator";
 import { triageMessage, type TriageResult } from "./triage";
 
@@ -23,6 +26,7 @@ export interface AiReplyResult {
 }
 
 export interface AiReplyOptions {
+  /** faq_number 順のFAQ。省略すると Supabase の public.faqs から取得する */
   faqs?: FaqEntry[];
   generator?: ReplyGenerator;
 }
@@ -31,10 +35,14 @@ const defaultGenerator = new TemplateReplyGenerator();
 
 export async function createAiReply(
   customerMessage: string,
-  { faqs = loadFaq(), generator = defaultGenerator }: AiReplyOptions = {},
+  { faqs, generator = defaultGenerator }: AiReplyOptions = {},
 ): Promise<AiReplyResult> {
+  // FAQが取れない・空のときは、判定も返信もせずにエラーにする（推測で答えない）
+  const faqList = faqs ?? (await fetchFaqs());
+  if (faqList.length === 0) throw new FaqUnavailableError("FAQが登録されていません");
+
   const message = customerMessage.trim();
-  const triage = triageMessage(message, faqs);
+  const triage = triageMessage(message, faqList);
   const content = (await generator.generate({ customerMessage: message, triage })).trim();
   if (content === "") throw new Error("AIの返信が空です");
 
