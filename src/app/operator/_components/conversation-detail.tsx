@@ -3,7 +3,7 @@
 import { useEffect, useRef } from "react";
 import type { Conversation, Message } from "@/lib/chat-types";
 import { customerLabel, formatDateTime, SENDER_LABELS } from "../_lib/display";
-import { canClose, canReply, canStart, MAX_CONTENT_LENGTH } from "../_lib/mock-api";
+import { canClose, canReply, canStart, MAX_CONTENT_LENGTH } from "../_lib/rules";
 import { StatusBadge } from "./status-badge";
 
 interface Props {
@@ -12,6 +12,8 @@ interface Props {
   currentOperatorId: string;
   draft: string;
   onDraftChange: (value: string) => void;
+  /** 送信中の操作。終わるまでほかの操作を押せないようにする */
+  busy: "start" | "send" | "close" | null;
   onStart: () => void;
   onClose: () => void;
   onSend: () => void;
@@ -37,6 +39,7 @@ export function ConversationDetail({
   currentOperatorId,
   draft,
   onDraftChange,
+  busy,
   onStart,
   onClose,
   onSend,
@@ -50,7 +53,7 @@ export function ConversationDetail({
   const replyEnabled = disabledReason === null;
   const trimmedLength = draft.trim().length;
   const tooLong = trimmedLength > MAX_CONTENT_LENGTH;
-  const canSubmit = replyEnabled && trimmedLength > 0 && !tooLong;
+  const canSubmit = replyEnabled && trimmedLength > 0 && !tooLong && busy === null;
 
   const assignee =
     conversation.assigned_operator_id === null
@@ -77,18 +80,20 @@ export function ConversationDetail({
             <button
               type="button"
               onClick={onStart}
-              className="rounded-md bg-emerald-700 px-3 py-1.5 text-sm font-semibold text-white hover:bg-emerald-800"
+              disabled={busy !== null}
+              className="rounded-md bg-emerald-700 px-3 py-1.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:cursor-wait disabled:opacity-60"
             >
-              対応開始
+              {busy === "start" ? "開始中…" : "対応開始"}
             </button>
           )}
           {canClose(conversation, currentOperatorId) && (
             <button
               type="button"
               onClick={onClose}
-              className="rounded-md border border-stone-300 bg-white px-3 py-1.5 text-sm font-semibold text-stone-700 hover:bg-stone-100"
+              disabled={busy !== null}
+              className="rounded-md border border-stone-300 bg-white px-3 py-1.5 text-sm font-semibold text-stone-700 hover:bg-stone-100 disabled:cursor-wait disabled:opacity-60"
             >
-              対応完了
+              {busy === "close" ? "完了処理中…" : "対応完了"}
             </button>
           )}
         </div>
@@ -139,6 +144,7 @@ export function ConversationDetail({
           rows={3}
           value={draft}
           disabled={!replyEnabled}
+          readOnly={busy === "send"}
           onChange={(e) => onDraftChange(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
@@ -158,7 +164,7 @@ export function ConversationDetail({
             disabled={!canSubmit}
             className="ml-auto rounded-md bg-emerald-700 px-4 py-1.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-stone-300"
           >
-            送信
+            {busy === "send" ? "送信中…" : "送信"}
           </button>
         </div>
       </form>

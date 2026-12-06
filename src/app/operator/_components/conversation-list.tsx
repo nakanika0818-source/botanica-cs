@@ -21,6 +21,8 @@ interface Props {
   selectedId: string | null;
   onSelect: (id: string) => void;
   currentOperatorId: string;
+  /** 一覧を初めて読み込んでいる間 */
+  loading?: boolean;
 }
 
 export function ConversationList({
@@ -31,6 +33,7 @@ export function ConversationList({
   selectedId,
   onSelect,
   currentOperatorId,
+  loading = false,
 }: Props) {
   return (
     <section aria-label="問い合わせ一覧" className="flex min-h-0 flex-col border-r border-stone-200 bg-white">
@@ -57,7 +60,9 @@ export function ConversationList({
 
       <ul className="min-h-0 flex-1 overflow-y-auto">
         {conversations.length === 0 && (
-          <li className="px-4 py-8 text-center text-sm text-stone-500">該当する問い合わせはありません</li>
+          <li className="px-4 py-8 text-center text-sm text-stone-500">
+            {loading ? "読み込んでいます…" : "該当する問い合わせはありません"}
+          </li>
         )}
         {conversations.map((c) => {
           const selected = c.id === selectedId;
