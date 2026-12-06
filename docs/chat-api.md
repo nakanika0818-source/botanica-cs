@@ -51,6 +51,9 @@
 ### 1.4 DBへの書き込みと読み取り
 
 - `authenticated`（ブラウザのセッション）に許されているのは読み取り（select）だけです。RLS によって、顧客は自分の会話とそのメッセージ、担当者はすべての会話とメッセージを読めます。
+  - RLS での担当者は、JWT の `is_anonymous` が `'false'` で、`operators` に本人の行があるユーザーです。匿名ユーザーは、誤って `operators` に登録されていても、自分の会話以外は読めません。
+  - 会話の閲覧ポリシー自体にもこの条件を明示するため、`supabase/operator_read_policy_hardening.sql` を `BOTANICA_chat_setup.sql` の後に実行します。
+- 読み取りのAPI（3.2・3.3）は、リクエストした本人のセッションのクライアントで読み、RLS に従います。service_role は使いません。
 - 書き込み（会話の作成と状態の変更、メッセージの追加）は、API の中で service_role のクライアントを使って行います。service_role は RLS を通らないので、**書き込む前に必ず 1.3 の判定と会話の状態の確認をコードで行います**。service_role のキーはサーバーだけで使い、ブラウザには渡しません。
 - 削除と、メッセージの更新はできません（権限がありません）。
 
@@ -72,8 +75,8 @@
 | --- | --- | --- |
 | 400 | `invalid_request` | 入力が不正（本文が空、長すぎる など） |
 | 401 | `unauthorized` | Supabase のセッションがない、または無効 |
-| 403 | `forbidden` | 他人の会話にアクセスした、`operators` に登録されていない、匿名ユーザーが担当者用のAPIを呼んだ |
-| 404 | `not_found` | 会話が存在しない |
+| 403 | `forbidden` | 他人の会話に送信した（3.4）、`operators` に登録されていない、匿名ユーザーが担当者用のAPIを呼んだ |
+| 404 | `not_found` | 会話が存在しない。メッセージの取得（3.3）では、閲覧できない会話も 404 |
 | 409 | `invalid_status` | 今の状態ではその操作ができない |
 | 500 | `internal_error` | サーバー側のエラー |
 | 503 | `ai_reply_failed` | 顧客メッセージは保存できたが、AIの返信を作成・保存できなかった（3.4） |
@@ -125,9 +128,9 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `GET /api/operator/conversations`
 
-- 認証: 担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。
+- 認証: 担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。セッションがなければ `401`、担当者でなければ `403` です。
 - クエリ
-  - `status`（任意）: 状態で絞り込みます。カンマ区切りで複数指定できます。例: `?status=waiting_operator,operator_handling`。省略すると `closed` 以外を返します。
+  - `status`（任意）: 状態で絞り込みます。カンマ区切りで複数指定できます。例: `?status=waiting_operator,operator_handling`。省略すると `closed` 以外を返します。知らない状態を指定すると `400 invalid_request` です。
 - 出力: `200 OK`（`ListConversationsResponse`）。`created_at` の新しい順に並べます。
 
 ```json
@@ -146,9 +149,13 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `GET /api/conversations/{id}/messages`
 
-- 認証: その会話の顧客本人か、担当者のセッションが必要です。
+- 認証: その会話の顧客本人か、担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。
+  - セッションがない・無効なら `401` です。
+  - 閲覧できない会話（他人の会話）と存在しない会話は、区別せずどちらも `404 not_found` を返します。会話IDが存在するかどうかを、閲覧できない人には知らせません。
+  - 読み取りは本人のセッションで行い、RLS に従います。存在の確認のためにも service_role は使いません。
+  - 匿名ユーザーは、`operators` に登録されていても担当者として扱わず、自分の会話だけを読めます。
 - クエリ
-  - `after`（任意）: ISO 8601 の日時です。これより後のメッセージだけを返します。Realtime が切れたあとに、抜けたメッセージを取り直すときに使います。
+  - `after`（任意）: ISO 8601 の日時です。これより後のメッセージだけを返します。Realtime が切れたあとに、抜けたメッセージを取り直すときに使います。日時として読めなければ `400 invalid_request` です。
 - 出力: `200 OK`（`ListMessagesResponse`）。`created_at`、`id` の古い順に並べます。
 
 ```json

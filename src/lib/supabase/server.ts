@@ -74,6 +74,15 @@ export async function getSessionUser(): Promise<User | null> {
   return verifyUser(await createSessionClient());
 }
 
+/**
+ * Cookie のセッションを検証し、ユーザーと、そのセッションのクライアントを返す。
+ * クライアントでの読み取りには本人の権限（authenticated）と RLS がかかる。ユーザーがいなければ user は null
+ */
+export async function getSessionContext(): Promise<{ supabase: SupabaseClient; user: User | null }> {
+  const supabase = await createSessionClient();
+  return { supabase, user: await verifyUser(supabase) };
+}
+
 /** 匿名ログインに失敗したとき。status は Supabase Auth の HTTP ステータス（通信できなかったときは undefined） */
 export class AnonymousSignInError extends Error {
   readonly status: number | undefined;
