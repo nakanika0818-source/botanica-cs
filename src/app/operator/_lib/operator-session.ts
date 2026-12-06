@@ -5,6 +5,7 @@
  * 画面の表示を切り替えるための確認で、各APIもリクエストごとに同じ確認を行う。
  */
 import "server-only";
+import { connection } from "next/server";
 import { isOperator } from "@/lib/chat/read-conversations";
 import { createSessionChatReader } from "@/lib/chat/session-reader";
 import { SupabaseConfigError } from "@/lib/supabase/admin";
@@ -17,6 +18,9 @@ export type OperatorSession =
   | { kind: "config_error"; message: string };
 
 export async function getOperatorSession(): Promise<OperatorSession> {
+  // 設定の確認より先に、リクエストを待つ。設定がないままビルドしたときに、
+  // 「設定を確認してください」の表示が静的なページとして固定されないようにする
+  await connection();
   let context: Awaited<ReturnType<typeof getSessionContext>>;
   try {
     context = await getSessionContext();
