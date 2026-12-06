@@ -11,7 +11,8 @@
 import "server-only";
 import { FaqUnavailableError, type FaqEntry } from "./faq";
 import { fetchFaqs } from "./faq-source";
-import { TemplateReplyGenerator, type ReplyGenerator } from "./reply-generator";
+import { createReplyGenerator } from "./claude-reply-generator";
+import type { ReplyGenerator } from "./reply-generator";
 import { triageMessage, type TriageResult } from "./triage";
 
 export interface AiReplyResult {
@@ -28,14 +29,15 @@ export interface AiReplyResult {
 export interface AiReplyOptions {
   /** faq_number 順のFAQ。省略すると Supabase の public.faqs から取得する */
   faqs?: FaqEntry[];
+  /** 返信文の作り方。省略すると環境変数で決める（Claude の設定がなければ定型文） */
   generator?: ReplyGenerator;
 }
 
-const defaultGenerator = new TemplateReplyGenerator();
+let defaultGenerator: ReplyGenerator | null = null;
 
 export async function createAiReply(
   customerMessage: string,
-  { faqs, generator = defaultGenerator }: AiReplyOptions = {},
+  { faqs, generator = (defaultGenerator ??= createReplyGenerator()) }: AiReplyOptions = {},
 ): Promise<AiReplyResult> {
   // FAQが取れない・空のときは、判定も返信もせずにエラーにする（推測で答えない）
   const faqList = faqs ?? (await fetchFaqs());
