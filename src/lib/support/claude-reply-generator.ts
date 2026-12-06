@@ -14,6 +14,7 @@ import "server-only";
 import Anthropic from "@anthropic-ai/sdk";
 import type { FaqEntry } from "./faq";
 import {
+  FaqOriginalReplyGenerator,
   TemplateReplyGenerator,
   type ReplyGenerator,
   type ReplyGeneratorInput,
@@ -126,10 +127,12 @@ function logFailure(error: unknown): void {
 
 /**
  * 環境変数から返信の作り方を決める。
- * ANTHROPIC_API_KEY と CLAUDE_MODEL の両方があれば Claude、どちらかがなければ定型文（Claude は呼ばない）。
+ * - AI_REPLY_MODE=faq_original なら、FAQの回答原文をそのまま返す（Claude は呼ばない。結合テスト用）
+ * - ANTHROPIC_API_KEY と CLAUDE_MODEL の両方があれば Claude、どちらかがなければ定型文（Claude は呼ばない）
  * キーは明示的に渡し、ほかの認証情報（ローカルのログイン情報など）には頼らない。
  */
 export function createReplyGenerator(env: NodeJS.ProcessEnv = process.env): ReplyGenerator {
+  if (env.AI_REPLY_MODE?.trim() === "faq_original") return new FaqOriginalReplyGenerator();
   const apiKey = env.ANTHROPIC_API_KEY?.trim();
   const model = env.CLAUDE_MODEL?.trim();
   if (!apiKey || !model) return new TemplateReplyGenerator();

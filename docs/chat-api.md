@@ -34,6 +34,7 @@
 - **担当者:** Supabase Auth で通常のログイン（匿名ではない）をします。
 - **同じセッションを使う:** ブラウザでは `@supabase/ssr` の `createBrowserClient` を使います。APIは Cookie に入ったそのセッションを、Realtime はそのクライアントをそのまま使います。APIのために別のトークンや Cookie を作ることはしません。
 - サーバーは `createServerClient` で Cookie からセッションを読みます。本人の確認には `supabase.auth.getUser()` を使い、改ざんされていないことを Supabase に確かめます。
+  - セッションを読むときの環境変数は、ブラウザと同じ `NEXT_PUBLIC_SUPABASE_URL` と `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` です。`NEXT_PUBLIC_SUPABASE_URL` がサーバー用の `SUPABASE_URL` と別のプロジェクトなら、エラーにします。
 
 ### 1.3 送信者と権限はサーバーが決める（重要）
 
@@ -74,6 +75,7 @@
 | 404 | `not_found` | 会話が存在しない |
 | 409 | `invalid_status` | 今の状態ではその操作ができない |
 | 500 | `internal_error` | サーバー側のエラー |
+| 503 | `ai_reply_failed` | 顧客メッセージは保存できたが、AIの返信を作成・保存できなかった（3.4） |
 
 ## 2. 状態の移り変わり
 
@@ -174,6 +176,23 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
   - 担当者が送れるのは、自分が `assigned_operator_id` になっている `operator_handling` の会話だけです。それ以外は `409` か `403` を返します。
   - 顧客が `ai_handling` の会話に送ったときは、AIの返信を作って `ai_reply` に入れます。AIが引き継ぎを判断したときは、会話を `waiting_operator` に変えます。
   - 顧客が `waiting_operator` か `operator_handling` の会話に送ったときは、保存だけします（`ai_reply` は `null`）。
+  - 確認と保存は、DB関数（`supabase/chat_message_functions.sql`）の中で1つのトランザクションとして行います。どちらの関数も会話の行を `FOR UPDATE` でロックするので、担当者の「対応完了」とは順番に処理され、完了した会話には保存されません。
+    - `chat_insert_customer_message`: 会話の所有者と状態の確認と、顧客メッセージの保存
+    - `chat_save_ai_reply`: 会話がまだ `ai_handling` かの確認と、AIの返信の保存。引き継ぎのときは `waiting_operator` への変更も同時に行い、片方が失敗すれば両方取り消されます
+    - AIの返信の生成（Claude の呼び出し）は、2つの関数の間、トランザクションの外で行います。
+    - どちらの関数も `service_role` だけが実行でき、ブラウザ（`anon`・`authenticated`）からは実行できません。
+  - AIの返信を作っている間に、担当者の操作などで会話が `ai_handling` でなくなったときは、その状態を上書きせず、AIの返信も保存しません（`201`、`ai_reply` は `null`、`conversation` は最新の状態）。
+  - `category` は、まだ `null` のときだけ、AIが判定した分類を入れます。
+  - 途中で失敗したときに保存されているもの
+
+    | 失敗した場所 | 保存されているもの | 応答 |
+    | --- | --- | --- |
+    | 顧客メッセージの保存 | なし | `500 internal_error` |
+    | AIの返信の作成（FAQが取れない など） | 顧客メッセージだけ。会話は `ai_handling` のまま | `503 ai_reply_failed` |
+    | AIの返信の保存（引き継ぎでの状態の変更を含む） | 顧客メッセージだけ。返信の保存と状態の変更は取り消され、会話は `ai_handling` のまま | `503 ai_reply_failed` |
+
+    `ai_reply_failed` のときは、顧客メッセージは保存済みです（Realtime でも届きます）。画面は同じ内容を自動で送り直さず、エラーの `message` を表示してください。
+  - 初回版のこのAPIは、顧客の送信だけを扱います。担当者の送信は次の工程で追加します（それまでは、会話の顧客本人でなければ `403`）。
 - 出力: `201 Created`（`SendMessageResponse`）
 
 ```json

@@ -108,7 +108,8 @@ export type ApiErrorCode =
   | "not_found" // 404 会話がない
   | "invalid_request" // 400 入力が不正
   | "invalid_status" // 409 今の状態ではその操作ができない
-  | "internal_error"; // 500
+  | "internal_error" // 500
+  | "ai_reply_failed"; // 503 顧客メッセージは保存済みだが、AIの返信を作成・保存できなかった（送り直さない）
 export interface ApiError {
   error: { code: ApiErrorCode; message: string };
 }

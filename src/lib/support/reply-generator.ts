@@ -37,3 +37,11 @@ export class TemplateReplyGenerator implements ReplyGenerator {
     }
   }
 }
+
+/** FAQ回答のときはFAQの回答原文だけを返す（引き継ぎ・対象外は定型文）。結合テストなど、Claude を呼ばずに動かすとき用 */
+export class FaqOriginalReplyGenerator implements ReplyGenerator {
+  private readonly template = new TemplateReplyGenerator();
+  async generate(input: ReplyGeneratorInput): Promise<string> {
+    return input.triage.kind === "faq_answer" ? input.triage.faq.answer : this.template.generate(input);
+  }
+}
