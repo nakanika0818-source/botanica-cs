@@ -204,3 +204,16 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
   - `ai_handling` と `waiting_operator` の会話は、どの担当者でも完了できます。
   - すでに `closed` なら `409 invalid_status` を返します。
 - 出力: `200 OK`（`ConversationActionResponse`）
+
+## 4. AIの返信と引き継ぎの判定（仮実装）
+
+`src/lib/support/` にあります。料金のかかるAPIは呼ばず、決まったルールで判定します。
+
+- FAQは教材の `data/case4-faq.csv` だけを根拠にします。
+- `createAiReply(content)` が `{ content, handoff, category }` を返します。APIは `content` をAIのメッセージとして保存し、`handoff` が true なら会話を `waiting_operator` に変え、`category` が null でなければ `conversations.category` に入れます。
+- 判定は次の3つです。
+  - **FAQで案内:** FAQに根拠がある一般的な質問（例: 返品の条件、送料）。FAQの回答をそのまま返します。
+  - **担当者へ引き継ぎ:** 個別の注文の返品・配送状況・変更、在庫数、破損や肌トラブル、担当者を希望された場合、FAQで解決できないサポートの質問。
+  - **対象外:** 株価など、ボタニカのサポートと関係のない質問。推測では答えず、対象外であることを伝えます（引き継ぎはしません）。
+- 在庫数や個別の配送状況は、FAQから推測して答えません。
+- 返信文を作る部分（`ReplyGenerator`）は差し替えられます。LLMに替えても、判定の結果は変えず、FAQの回答だけを根拠にします。
