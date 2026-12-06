@@ -51,6 +51,9 @@
 ### 1.4 DBへの書き込みと読み取り
 
 - `authenticated`（ブラウザのセッション）に許されているのは読み取り（select）だけです。RLS によって、顧客は自分の会話とそのメッセージ、担当者はすべての会話とメッセージを読めます。
+  - RLS での担当者は、JWT の `is_anonymous` が `'false'` で、`operators` に本人の行があるユーザーです。匿名ユーザーは、誤って `operators` に登録されていても、自分の会話以外は読めません。
+  - 会話の閲覧ポリシー自体にもこの条件を明示するため、`supabase/operator_read_policy_hardening.sql` を `BOTANICA_chat_setup.sql` の後に実行します。
+- 読み取りのAPI（3.2・3.3）は、リクエストした本人のセッションのクライアントで読み、RLS に従います。service_role は使いません。
 - 書き込み（会話の作成と状態の変更、メッセージの追加）は、API の中で service_role のクライアントを使って行います。service_role は RLS を通らないので、**書き込む前に必ず 1.3 の判定と会話の状態の確認をコードで行います**。service_role のキーはサーバーだけで使い、ブラウザには渡しません。
 - 削除と、メッセージの更新はできません（権限がありません）。
 
@@ -72,8 +75,8 @@
 | --- | --- | --- |
 | 400 | `invalid_request` | 入力が不正（本文が空、長すぎる など） |
 | 401 | `unauthorized` | Supabase のセッションがない、または無効 |
-| 403 | `forbidden` | 他人の会話にアクセスした、`operators` に登録されていない、匿名ユーザーが担当者用のAPIを呼んだ |
-| 404 | `not_found` | 会話が存在しない |
+| 403 | `forbidden` | 他人の会話に送信した（3.4）、ほかの担当者が対応中の会話に返信・対応完了しようとした、`operators` に登録されていない、匿名ユーザーが担当者用のAPIを呼んだ |
+| 404 | `not_found` | 会話が存在しない。メッセージの取得（3.3）では、閲覧できない会話も 404 |
 | 409 | `invalid_status` | 今の状態ではその操作ができない |
 | 500 | `internal_error` | サーバー側のエラー |
 | 503 | `ai_reply_failed` | 顧客メッセージは保存できたが、AIの返信を作成・保存できなかった（3.4） |
@@ -125,9 +128,9 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `GET /api/operator/conversations`
 
-- 認証: 担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。
+- 認証: 担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。セッションがなければ `401`、担当者でなければ `403` です。
 - クエリ
-  - `status`（任意）: 状態で絞り込みます。カンマ区切りで複数指定できます。例: `?status=waiting_operator,operator_handling`。省略すると `closed` 以外を返します。
+  - `status`（任意）: 状態で絞り込みます。カンマ区切りで複数指定できます。例: `?status=waiting_operator,operator_handling`。省略すると `closed` 以外を返します。知らない状態を指定すると `400 invalid_request` です。
 - 出力: `200 OK`（`ListConversationsResponse`）。`created_at` の新しい順に並べます。
 
 ```json
@@ -146,9 +149,13 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `GET /api/conversations/{id}/messages`
 
-- 認証: その会話の顧客本人か、担当者のセッションが必要です。
+- 認証: その会話の顧客本人か、担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。
+  - セッションがない・無効なら `401` です。
+  - 閲覧できない会話（他人の会話）と存在しない会話は、区別せずどちらも `404 not_found` を返します。会話IDが存在するかどうかを、閲覧できない人には知らせません。
+  - 読み取りは本人のセッションで行い、RLS に従います。存在の確認のためにも service_role は使いません。
+  - 匿名ユーザーは、`operators` に登録されていても担当者として扱わず、自分の会話だけを読めます。
 - クエリ
-  - `after`（任意）: ISO 8601 の日時です。これより後のメッセージだけを返します。Realtime が切れたあとに、抜けたメッセージを取り直すときに使います。
+  - `after`（任意）: ISO 8601 の日時です。これより後のメッセージだけを返します。Realtime が切れたあとに、抜けたメッセージを取り直すときに使います。日時として読めなければ `400 invalid_request` です。
 - 出力: `200 OK`（`ListMessagesResponse`）。`created_at`、`id` の古い順に並べます。
 
 ```json
@@ -164,7 +171,8 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `POST /api/conversations/{id}/messages`
 
-- 認証: その会話の顧客本人か、担当者のセッションが必要です。
+- 認証: その会話の顧客本人か、担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。セッションがなければ `401` です。
+  - 会話の顧客本人なら顧客として、そうでなく担当者なら担当者として送ります。どちらでもなければ、他人の会話なので `403` です。
 - 入力（`SendMessageRequest`）。`content` は前後の空白を除いて1〜2000文字です。
 
 ```json
@@ -174,14 +182,17 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 - サーバーの動き
   - `sender_type` と `sender_id` は、1.3 の判定結果で決めます（顧客なら `customer` と本人のユーザーID、担当者なら `operator` と本人のユーザーID）。
   - 会話が `closed` のときは `409 invalid_status` を返します。
-  - 担当者が送れるのは、自分が `assigned_operator_id` になっている `operator_handling` の会話だけです。それ以外は `409` か `403` を返します。
+  - 担当者が送れるのは、自分が `assigned_operator_id` になっている `operator_handling` の会話だけです。
+    - `ai_handling` と `waiting_operator`（対応開始の前）は `409 invalid_status`、ほかの担当者が対応中の会話は `403 forbidden` です。
+    - 担当者の送信では、AIの返信は作りません（`ai_reply` は `null`）。
   - 顧客が `ai_handling` の会話に送ったときは、AIの返信を作って `ai_reply` に入れます。AIが引き継ぎを判断したときは、会話を `waiting_operator` に変えます。
   - 顧客が `waiting_operator` か `operator_handling` の会話に送ったときは、保存だけします（`ai_reply` は `null`）。
-  - 確認と保存は、DB関数（`supabase/chat_message_functions.sql`）の中で1つのトランザクションとして行います。どちらの関数も会話の行を `FOR UPDATE` でロックするので、担当者の「対応完了」とは順番に処理され、完了した会話には保存されません。
-    - `chat_insert_customer_message`: 会話の所有者と状態の確認と、顧客メッセージの保存
-    - `chat_save_ai_reply`: 会話がまだ `ai_handling` かの確認と、AIの返信の保存。引き継ぎのときは `waiting_operator` への変更も同時に行い、片方が失敗すれば両方取り消されます
-    - AIの返信の生成（Claude の呼び出し）は、2つの関数の間、トランザクションの外で行います。
-    - どちらの関数も `service_role` だけが実行でき、ブラウザ（`anon`・`authenticated`）からは実行できません。
+  - 確認と保存は、DB関数の中で1つのトランザクションとして行います。どの関数も会話の行を `FOR UPDATE` でロックするので、同じ会話への操作（顧客の送信、AIの返信、担当者の対応開始・返信・対応完了）は順番に処理され、完了した会話には保存されません。
+    - `chat_insert_customer_message`（`supabase/chat_message_functions.sql`）: 会話の所有者と状態の確認と、顧客メッセージの保存
+    - `chat_save_ai_reply`（同上）: 会話がまだ `ai_handling` かの確認と、AIの返信の保存。引き継ぎのときは `waiting_operator` への変更も同時に行い、片方が失敗すれば両方取り消されます
+    - `chat_insert_operator_message`（`supabase/operator_action_functions.sql`）: 担当者の登録、会話の状態と担当者の確認と、担当者のメッセージの保存
+    - AIの返信の生成（Claude の呼び出し）は、顧客メッセージの保存とAIの返信の保存の間、トランザクションの外で行います。
+    - どの関数も `service_role` だけが実行でき、ブラウザ（`anon`・`authenticated`）からは実行できません。
   - AIの返信を作っている間に、担当者の操作などで会話が `ai_handling` でなくなったときは、その状態を上書きせず、AIの返信も保存しません（`201`、`ai_reply` は `null`、`conversation` は最新の状態）。
   - `category` は、まだ `null` のときだけ、AIが判定した分類を入れます。
   - 途中で失敗したときに保存されているもの
@@ -193,7 +204,6 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
     | AIの返信の保存（引き継ぎでの状態の変更を含む） | 顧客メッセージだけ。返信の保存と状態の変更は取り消され、会話は `ai_handling` のまま | `503 ai_reply_failed` |
 
     `ai_reply_failed` のときは、顧客メッセージは保存済みです（Realtime でも届きます）。画面は同じ内容を自動で送り直さず、エラーの `message` を表示してください。
-  - 初回版のこのAPIは、顧客の送信だけを扱います。担当者の送信は次の工程で追加します（それまでは、会話の顧客本人でなければ `403`）。
 - 出力: `201 Created`（`SendMessageResponse`）
 
 ```json
@@ -204,25 +214,39 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 }
 ```
 
+担当者が送ったとき:
+
+```json
+{
+  "message": { "id": "uuid", "sender_type": "operator", "sender_id": "operator-user-uuid", "content": "担当の者です。確認いたします。", "…": "…" },
+  "ai_reply": null,
+  "conversation": { "id": "uuid", "status": "operator_handling", "assigned_operator_id": "operator-user-uuid", "…": "…" }
+}
+```
+
 ### 3.5 対応開始（担当者）
 
 `POST /api/operator/conversations/{id}/start`
 
-- 認証: 担当者のセッションが必要です。
+- 認証: 担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。セッションがなければ `401`、担当者でなければ `403` です。
 - 入力: 本文はいりません。担当者IDは送りません。ログイン中の本人が担当になります。
-- サーバーの動き: `waiting_operator` の会話だけを `operator_handling` に変え、`assigned_operator_id` に本人のユーザーIDを入れます。2人が同時に押しても1人だけが担当になるよう、状態を確認しながら更新します（`WHERE status = 'waiting_operator'`）。それ以外の状態なら `409 invalid_status` を返します。
+- サーバーの動き: `waiting_operator` の会話だけを `operator_handling` に変え、`assigned_operator_id` に本人のユーザーIDを入れます。それ以外の状態なら `409 invalid_status` を返します。会話がなければ `404` です。
+  - DB関数 `chat_operator_start`（`supabase/operator_action_functions.sql`）の中で、会話の行を `FOR UPDATE` でロックしてから状態を確かめ、更新します（更新の条件にも `status = 'waiting_operator'` を入れます）。
+  - 2人が同時に押しても、先にロックを取った1人だけが担当になります。もう1人は更新後の状態を読むので `409` になり、担当者は書き換わりません。
 - 出力: `200 OK`（`ConversationActionResponse`）
 
 ### 3.6 対応完了（担当者）
 
 `POST /api/operator/conversations/{id}/close`
 
-- 認証: 担当者のセッションが必要です。
+- 認証: 担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。セッションがなければ `401`、担当者でなければ `403` です。
 - 入力: 本文はいりません。
-- サーバーの動き: 会話の `status` を `closed` にします（完了日時の列はありません）。
-  - `operator_handling` の会話を完了できるのは、`assigned_operator_id` の本人だけです。
+- サーバーの動き: 会話の `status` を `closed` にします（完了日時の列はありません。`assigned_operator_id` はそのまま残します）。
+  - `operator_handling` の会話を完了できるのは、`assigned_operator_id` の本人だけです。ほかの担当者は `403 forbidden` です。
   - `ai_handling` と `waiting_operator` の会話は、どの担当者でも完了できます。
-  - すでに `closed` なら `409 invalid_status` を返します。
+  - すでに `closed` なら `409 invalid_status` を返します。会話がなければ `404` です。
+  - DB関数 `chat_operator_close`（`supabase/operator_action_functions.sql`）の中で、会話の行をロックしてから確かめ、更新します。
+  - 完了した会話には、担当者の返信も顧客のメッセージも保存されません（どちらも `409`）。AIの返信を作っている間に完了された場合も、AIの返信は保存されません。
 - 出力: `200 OK`（`ConversationActionResponse`）
 
 ## 4. AIの返信と引き継ぎの判定（仮実装）
