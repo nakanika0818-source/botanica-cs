@@ -1,54 +1,15 @@
 /**
  * 画面確認用の仮データ（モック）。Supabase や外部APIには接続しない。
- *
- * docs/chat-api.md の入出力（src/lib/chat-types.ts の型）に合わせてあるので、
- * 次の工程で CustomerChatClient を「fetch + Supabase Realtime」の実装に差し替えれば、
- * 画面側はそのまま使える。
+ * 担当者の仮の返信や、担当者待ちから対応中への自動の切り替えを含むので、
+ * NEXT_PUBLIC_CHAT_CLIENT=demo のときだけ使う（API接続や模擬通信では使わない）。
  */
-import type {
-  ApiErrorCode,
-  Conversation,
-  CreateConversationRequest,
-  CreateConversationResponse,
-  Message,
-  SendMessageRequest,
-  SendMessageResponse,
-} from "@/lib/chat-types";
-
-/** Realtime で届く想定の変更 */
-export type ChatEvent =
-  | { type: "message"; message: Message }
-  | { type: "conversation"; conversation: Conversation };
-
-/** 顧客チャット画面が使うAPIの窓口 */
-export interface CustomerChatClient {
-  /** POST /api/conversations */
-  createConversation(
-    req: CreateConversationRequest,
-  ): Promise<CreateConversationResponse>;
-  /** POST /api/conversations/{id}/messages */
-  sendMessage(
-    conversationId: string,
-    req: SendMessageRequest,
-  ): Promise<SendMessageResponse>;
-  /** Realtime の購読。戻り値の関数で購読をやめる */
-  subscribe(
-    conversationId: string,
-    onEvent: (event: ChatEvent) => void,
-  ): () => void;
-}
-
-export const MAX_CONTENT_LENGTH = 2000;
-
-export class ChatApiError extends Error {
-  constructor(
-    readonly code: ApiErrorCode,
-    message: string,
-  ) {
-    super(message);
-    this.name = "ChatApiError";
-  }
-}
+import type { Conversation, Message } from "@/lib/chat-types";
+import {
+  ChatApiError,
+  MAX_CONTENT_LENGTH,
+  type ChatEvent,
+  type CustomerChatClient,
+} from "./chat-client";
 
 // ---- ここから仮データの実装 ----
 

@@ -9,16 +9,19 @@ import {
   type ReactNode,
 } from "react";
 import type { Conversation, Message } from "@/lib/chat-types";
-import { STATUS_DISPLAY } from "./chat-status";
 import {
+  ChatApiError,
   MAX_CONTENT_LENGTH,
-  mockChatClient,
-  mockDemo,
   type CustomerChatClient,
-} from "./mock-chat-client";
-
-/** 画面確認用の操作パネルを出すか（仮データの間だけ true） */
-const SHOW_MOCK_DEMO = true;
+} from "./chat-client";
+import {
+  CHAT_CLIENT_MODE,
+  defaultChatClient,
+  type ChatClientMode,
+} from "./chat-client-mode";
+import { STATUS_DISPLAY } from "./chat-status";
+import { MOCK_API_SCENARIOS } from "./mock-api-fetch";
+import { mockDemo } from "./mock-chat-client";
 
 const WELCOME_TEXT =
   "こんにちは。BOTANICAのAIアシスタントです。スキンケア商品、ご注文や配送について、お気軽にご質問ください。";
@@ -33,6 +36,19 @@ function mergeMessages(current: Message[], incoming: Message[]): Message[] {
   );
 }
 
+/** ai_reply_failed のとき、保存済みの質問を画面に残すための仮のID（Realtime の購読を入れたら本物と置き換える） */
+const LOCAL_ID_PREFIX = "local-";
+
+/** ai_reply_failed のときの案内（サーバーの message の前に出す） */
+const SAVED_WITHOUT_REPLY_TITLE = "ご質問は保存済みです";
+
+type Notice = { title: string; message: string };
+
+function errorMessage(error: unknown): string {
+  if (error instanceof ChatApiError) return error.message;
+  return "送信できませんでした。時間をおいて、もう一度お試しください。";
+}
+
 function formatTime(iso: string): string {
   return new Date(iso).toLocaleTimeString("ja-JP", {
     hour: "2-digit",
@@ -41,9 +57,11 @@ function formatTime(iso: string): string {
 }
 
 export function ChatWidget({
-  client = mockChatClient,
+  client = defaultChatClient,
+  mode = CHAT_CLIENT_MODE,
 }: {
   client?: CustomerChatClient;
+  mode?: ChatClientMode;
 }) {
   const [open, setOpen] = useState(false);
   const [conversation, setConversation] = useState<Conversation | null>(null);
@@ -51,6 +69,7 @@ export function ChatWidget({
   const [draft, setDraft] = useState("");
   const [sendingText, setSendingText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const listEndRef = useRef<HTMLDivElement>(null);
@@ -63,9 +82,9 @@ export function ChatWidget({
   const isSending = sendingText !== null;
   const isAiThinking = isSending && status === "ai_handling";
 
-  // Realtime（いまは仮データ）で届く担当者のメッセージや状態の変化を受け取る
+  // Realtime で届く担当者のメッセージや状態の変化を受け取る（API接続では次の工程で追加する。今は demo だけ）
   useEffect(() => {
-    if (!conversationId) return;
+    if (!conversationId || !client.subscribe) return;
     return client.subscribe(conversationId, (event) => {
       if (event.type === "message") {
         setMessages((current) => mergeMessages(current, [event.message]));
@@ -107,31 +126,72 @@ export function ChatWidget({
     }
 
     setError(null);
+    setNotice(null);
     setSendingText(text);
     setDraft("");
     requestAnimationFrame(resizeTextarea);
 
-    try {
-      if (!conversation) {
-        const res = await client.createConversation({ first_message: text });
-        setConversation(res.conversation);
-        setMessages((current) => mergeMessages(current, res.messages));
-      } else {
-        const res = await client.sendMessage(conversation.id, { content: text });
-        setConversation(res.conversation);
-        setMessages((current) =>
-          mergeMessages(
-            current,
-            res.ai_reply ? [res.message, res.ai_reply] : [res.message],
-          ),
-        );
+    // 1. 会話がまだなければ作る（本文は {}。最初の質問は作ったあとで /messages に送る）
+    let conversationIdToSend = conversation?.id;
+    if (!conversationIdToSend) {
+      try {
+        const created = await client.createConversation({});
+        setConversation(created.conversation);
+        setMessages((current) => mergeMessages(current, created.messages));
+        conversationIdToSend = created.conversation.id;
+      } catch (e) {
+        // 会話も質問も保存されていないので、入力を戻して送り直せるようにする
+        setDraft(text);
+        setError(errorMessage(e));
+        setSendingText(null);
+        return;
       }
-    } catch {
-      setDraft(text);
-      setError("送信できませんでした。時間をおいて、もう一度お試しください。");
+    }
+
+    // 2. 同じブラウザのセッション（Cookie）のまま、質問を送る
+    try {
+      const res = await client.sendMessage(conversationIdToSend, { content: text });
+      setConversation(res.conversation);
+      setMessages((current) =>
+        mergeMessages(
+          current,
+          res.ai_reply ? [res.message, res.ai_reply] : [res.message],
+        ),
+      );
+    } catch (e) {
+      handleSendError(e, conversationIdToSend, text);
     } finally {
       setSendingText(null);
     }
+  }
+
+  function handleSendError(e: unknown, conversationIdSent: string, text: string) {
+    const code = e instanceof ChatApiError ? e.code : undefined;
+
+    if (code === "ai_reply_failed") {
+      // 質問は保存済み。入力を戻さず、自動で送り直しもしない
+      const local: Message = {
+        id: `${LOCAL_ID_PREFIX}${Date.now().toString(36)}`,
+        conversation_id: conversationIdSent,
+        sender_type: "customer",
+        sender_id: null,
+        content: text,
+        created_at: new Date().toISOString(),
+      };
+      setMessages((current) => mergeMessages(current, [local]));
+      setNotice({ title: SAVED_WITHOUT_REPLY_TITLE, message: errorMessage(e) });
+      return;
+    }
+
+    if (code === "invalid_status") {
+      // 顧客の送信が 409 になるのは、会話が対応完了になっているとき（docs/chat-api.md 3.4）
+      setConversation((current) => current && { ...current, status: "closed" });
+      return;
+    }
+
+    // ほかのエラーでは保存されていないので、入力を戻して送り直せるようにする
+    setDraft(text);
+    setError(errorMessage(e));
   }
 
   function handleSubmit(event: FormEvent) {
@@ -154,6 +214,7 @@ export function ChatWidget({
     setMessages([]);
     setDraft("");
     setError(null);
+    setNotice(null);
     requestAnimationFrame(() => textareaRef.current?.focus());
   }
 
@@ -199,9 +260,8 @@ export function ChatWidget({
       {/* 状態の表示 */}
       <StatusBar tone={display.tone} label={display.label} description={display.description} />
 
-      {SHOW_MOCK_DEMO && (
-        <MockDemoPanel conversation={conversation} />
-      )}
+      {mode === "demo" && <MockDemoPanel conversation={conversation} />}
+      {mode === "mock-api" && <MockApiPanel />}
 
       {/* メッセージ一覧 */}
       <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4">
@@ -216,6 +276,17 @@ export function ChatWidget({
               <MessageBubble message={m} />
             </li>
           ))}
+          {notice && (
+            <li>
+              <div
+                role="status"
+                className="rounded-xl border border-[var(--bc-amber)]/40 bg-[var(--bc-amber-soft)] px-4 py-3 text-sm text-[var(--bc-ink)]"
+              >
+                <p className="font-bold text-[var(--bc-amber)]">{notice.title}</p>
+                <p className="mt-1 leading-relaxed">{notice.message}</p>
+              </div>
+            </li>
+          )}
           {sendingText !== null && (
             <li>
               <Bubble tone="customer" meta="送信中…" pending>
@@ -341,11 +412,12 @@ const SENDER_LABEL = {
 } as const;
 
 function MessageBubble({ message }: { message: Message }) {
+  const time = formatTime(message.created_at);
   return (
     <Bubble
       tone={message.sender_type}
       senderLabel={message.sender_type === "customer" ? undefined : SENDER_LABEL[message.sender_type]}
-      meta={formatTime(message.created_at)}
+      meta={message.id.startsWith(LOCAL_ID_PREFIX) ? `${time} 保存済み・自動応答なし` : time}
     >
       {message.content}
     </Bubble>
@@ -444,6 +516,23 @@ function MockDemoPanel({ conversation }: { conversation: Conversation | null }) 
           担当者が対応完了
         </button>
       </div>
+    </details>
+  );
+}
+
+/** 模擬通信のときだけ出す、応答を切り替える言葉の一覧 */
+function MockApiPanel() {
+  return (
+    <details className="border-b border-dashed border-[var(--bc-ivory-dark)] bg-white/50 px-4 py-1.5 text-xs text-[var(--bc-muted)]">
+      <summary className="cursor-pointer py-1 select-none">模擬通信中（APIには接続していません）</summary>
+      <ul className="mt-1 mb-1 list-disc space-y-0.5 pl-4">
+        {MOCK_API_SCENARIOS.map((s) => (
+          <li key={s.keyword}>
+            「{s.keyword}」を含める: {s.result}
+          </li>
+        ))}
+        <li>それ以外: AIの返信（ai_handling のまま）</li>
+      </ul>
     </details>
   );
 }
