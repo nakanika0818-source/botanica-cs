@@ -1,0 +1,72 @@
+/**
+ * 顧客が ai_handling の会話に送ったメッセージに対する、AIの返信と引き継ぎ判定。
+ * API（POST /api/conversations, POST /api/conversations/{id}/messages）から呼ぶ想定。
+ *
+ * 呼び出し側（次の工程）でやること:
+ * - content を messages に sender_type "ai"、sender_id null で保存する
+ * - handoff が true なら、conversations.status を waiting_operator に変える
+ * - category を conversations.category に入れる（null なら変えない）
+ * - FaqUnavailableError が投げられたら、AIの返信を保存せず 500 internal_error を返す
+ */
+import "server-only";
+import { FaqUnavailableError, type FaqEntry } from "./faq";
+import { fetchFaqs } from "./faq-source";
+import { createReplyGenerator } from "./claude-reply-generator";
+import type { ReplyGenerator } from "./reply-generator";
+import { triageMessage, type TriageResult } from "./triage";
+
+export interface AiReplyResult {
+  /** AIの返信文（messages.content にそのまま入れる） */
+  content: string;
+  /** true なら担当者に引き継ぐ（status を waiting_operator にする） */
+  handoff: boolean;
+  /** 問い合わせの分類（FAQのカテゴリ）。決められないときは null */
+  category: string | null;
+  /** 判定の詳細（ログや確認用。DBには保存しない） */
+  triage: TriageResult;
+}
+
+export interface AiReplyOptions {
+  /** faq_number 順のFAQ。省略すると Supabase の public.faqs から取得する */
+  faqs?: FaqEntry[];
+  /** 返信文の作り方。省略すると環境変数で決める（Claude の設定がなければ定型文） */
+  generator?: ReplyGenerator;
+}
+
+let defaultGenerator: ReplyGenerator | null = null;
+
+export async function createAiReply(
+  customerMessage: string,
+  { faqs, generator = (defaultGenerator ??= createReplyGenerator()) }: AiReplyOptions = {},
+): Promise<AiReplyResult> {
+  // FAQが取れない・空のときは、判定も返信もせずにエラーにする（推測で答えない）
+  const faqList = faqs ?? (await fetchFaqs());
+  if (faqList.length === 0) throw new FaqUnavailableError("FAQが登録されていません");
+
+  const message = customerMessage.trim();
+  const triage = triageMessage(message, faqList);
+  const content = (await generator.generate({ customerMessage: message, triage })).trim();
+  if (content === "") throw new Error("AIの返信が空です");
+
+  return { content, handoff: triage.kind === "handoff", category: categoryOf(triage, message), triage };
+}
+
+/**
+ * 会話の分類。FAQで案内したときはそのFAQのカテゴリ。引き継ぎのときは理由から決め、
+ * 決められなければ null（あいまいなFAQの一致からは決めない）。
+ */
+function categoryOf(triage: TriageResult, message: string): string | null {
+  if (triage.kind === "faq_answer") return triage.faq.category;
+  if (triage.kind !== "handoff") return null;
+  switch (triage.reason) {
+    case "return_request":
+    case "product_issue":
+      return "返品";
+    case "inventory_quantity":
+      return "在庫";
+    case "order_specific":
+      return /届|配送|発送|配達|追跡/.test(message) ? "配送" : null;
+    default:
+      return null;
+  }
+}

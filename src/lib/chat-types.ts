@@ -63,12 +63,12 @@ export interface ConversationSummary extends Conversation {
 
 /** POST /api/conversations */
 export interface CreateConversationRequest {
-  /** 最初の問い合わせ文（任意） */
+  /** 最初の問い合わせ文。初回版では未対応（送ると 400）。会話を作ってから /messages に送る */
   first_message?: string;
 }
 export interface CreateConversationResponse {
   conversation: Conversation;
-  /** first_message を送った場合は、その顧客メッセージとAIの返信 */
+  /** 初回版では常に空の配列（first_message に対応したら、その顧客メッセージとAIの返信が入る） */
   messages: Message[];
 }
 
@@ -108,7 +108,8 @@ export type ApiErrorCode =
   | "not_found" // 404 会話がない
   | "invalid_request" // 400 入力が不正
   | "invalid_status" // 409 今の状態ではその操作ができない
-  | "internal_error"; // 500
+  | "internal_error" // 500
+  | "ai_reply_failed"; // 503 顧客メッセージは保存済みだが、AIの返信を作成・保存できなかった（送り直さない）
 export interface ApiError {
   error: { code: ApiErrorCode; message: string };
 }
