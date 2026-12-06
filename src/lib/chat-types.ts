@@ -1,6 +1,6 @@
 /**
  * BOTANICA カスタマーサポート：3つのWorktree（顧客チャット／担当者画面／AIバックエンド）で共通に使う型。
- * プロパティ名はDB（Supabase）の列名に合わせて snake_case にしている。
+ * プロパティ名は Supabase の既存テーブル（operators / conversations / messages）の列名に合わせている。
  * API仕様は docs/chat-api.md を参照。
  */
 
@@ -20,26 +20,32 @@ export type SenderType = (typeof SENDER_TYPES)[number];
 /** ISO 8601 形式の日時文字列（例: "2026-12-06T10:00:00.000Z"） */
 export type IsoDateString = string;
 
+/** 担当者（operators テーブルの1行）。登録は管理者が SQL Editor などで行う */
+export interface Operator {
+  user_id: string; // auth.users.id
+  created_at: IsoDateString;
+}
+
 /** 会話（conversations テーブルの1行） */
 export interface Conversation {
   id: string; // uuid
+  /** 会話を作った顧客（Supabase Auth の匿名ユーザー）のユーザーID */
+  customer_user_id: string;
   status: ConversationStatus;
-  /** 対応中・対応済みの担当者のユーザーID。担当者が付く前は null */
+  /** 対応中・対応済みの担当者のユーザーID（operators.user_id）。担当者が付く前は null */
   assigned_operator_id: string | null;
-  /** AIが担当者へ引き継いだ理由。引き継ぎ前は null */
-  handoff_reason: string | null;
+  /** 問い合わせの分類。サーバー側だけが設定する。未設定なら null */
+  category: string | null;
   created_at: IsoDateString;
-  updated_at: IsoDateString;
-  closed_at: IsoDateString | null;
 }
 
 /** メッセージ（messages テーブルの1行） */
 export interface Message {
   id: string; // uuid
   conversation_id: string;
-  /** サーバーが認証情報から決めた送信者種別。画面からの値は使わない */
+  /** サーバーが Supabase セッションから決めた送信者種別。画面から送られた値は使わない */
   sender_type: SenderType;
-  /** 担当者の場合はユーザーID。顧客とAIは null */
+  /** 顧客と担当者はそのユーザーID、AIは null（DBの制約 messages_sender_identity と同じ） */
   sender_id: string | null;
   content: string;
   created_at: IsoDateString;
@@ -52,8 +58,8 @@ export interface ConversationSummary extends Conversation {
 }
 
 // ---- API の入出力 ----
-// リクエストに sender_type・sender_id・ユーザーIDは含めない。
-// 顧客か担当者かは、サーバーが Cookie やログイン情報から判定する。
+// リクエストに sender_type・sender_id・customer_user_id・ユーザーIDは含めない。
+// 顧客か担当者かは、サーバーが Supabase セッションと operators テーブルから判定する。
 
 /** POST /api/conversations */
 export interface CreateConversationRequest {
@@ -86,7 +92,7 @@ export interface SendMessageResponse {
   message: Message;
   /** 顧客がAI対応中に送った場合だけ、AIの返信（なければ null） */
   ai_reply: Message | null;
-  /** 送信後の会話（AIが引き継ぎを判断した場合は status が変わる） */
+  /** 送信後の会話（AIが担当者への引き継ぎを判断した場合は status が waiting_operator になる） */
   conversation: Conversation;
 }
 
@@ -97,8 +103,8 @@ export interface ConversationActionResponse {
 
 /** エラー時の共通レスポンス */
 export type ApiErrorCode =
-  | "unauthorized" // 401 顧客Cookieやログインがない
-  | "forbidden" // 403 権限がない（他人の会話、担当者でない など）
+  | "unauthorized" // 401 Supabase セッションがない、または無効
+  | "forbidden" // 403 権限がない（他人の会話、operators に未登録 など）
   | "not_found" // 404 会話がない
   | "invalid_request" // 400 入力が不正
   | "invalid_status" // 409 今の状態ではその操作ができない

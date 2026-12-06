@@ -1,31 +1,66 @@
 # BOTANICA カスタマーサポート チャットAPI仕様
 
 3つのWorktreeで共通に使うAPIの約束ごとです。型は `src/lib/chat-types.ts` にまとめています。
+テーブルと権限は、Supabase に作成済みのもの（`operators` / `conversations` / `messages`）に合わせています。
 
 | Worktree | ブランチ | このAPIとの関係 |
 | --- | --- | --- |
-| botanica-cs-widget | feature/customer-widget | 顧客チャット画面から呼ぶ |
-| botanica-cs-operator | feature/operator-console | 担当者画面から呼ぶ |
+| botanica-cs-widget | feature/customer-widget | 顧客チャット画面から呼ぶ。Realtime で新着を受け取る |
+| botanica-cs-operator | feature/operator-console | 担当者画面から呼ぶ。Realtime で新着を受け取る |
 | botanica-cs-backend | feature/ai-backend | APIの中身（AI応答と引き継ぎ）を作る |
 
 ## 1. 共通ルール
 
 - データはJSONでやり取りします。日時はISO 8601形式（UTC）で表します。
-- プロパティ名はDBの列名に合わせて snake_case にしています。
-- 会話の状態（`status`）: `ai_handling` / `waiting_operator` / `operator_handling` / `closed`
-- 送信者の種別（`sender_type`）: `customer` / `ai` / `operator`
+- プロパティ名はDBの列名と同じです。
 
-### 1.1 送信者と権限はサーバーが決める（重要）
+### 1.1 既存テーブル（初回版）
+
+| テーブル | 列 |
+| --- | --- |
+| `operators` | `user_id`（auth.users.id）, `created_at` |
+| `conversations` | `id`, `customer_user_id`, `status`, `assigned_operator_id`（operators.user_id）, `category`, `created_at` |
+| `messages` | `id`, `conversation_id`, `sender_type`, `sender_id`, `content`, `created_at` |
+
+- `status`: `ai_handling` / `waiting_operator` / `operator_handling` / `closed`
+- `sender_type`: `customer` / `ai` / `operator`
+- `sender_id`: 顧客と担当者はそのユーザーID、AIは `null` です（DBの制約 `messages_sender_identity`）。
+- `content`: 空白だけの文字列は保存できません。
+- 引き継ぎの理由を保存する列、更新日時の列、完了日時の列はありません。初回版では、担当者待ちを `status = 'waiting_operator'` だけで表します。
+
+### 1.2 ログインとセッション
+
+- **顧客:** 顧客チャット画面で Supabase Auth の匿名ログイン（`signInAnonymously()`）をしてから、APIを呼びます。匿名ユーザーのユーザーIDが `conversations.customer_user_id` になります。
+- **担当者:** Supabase Auth で通常のログイン（匿名ではない）をします。
+- **同じセッションを使う:** ブラウザでは `@supabase/ssr` の `createBrowserClient` を使います。APIは Cookie に入ったそのセッションを、Realtime はそのクライアントをそのまま使います。APIのために別のトークンや Cookie を作ることはしません。
+- サーバーは `createServerClient` で Cookie からセッションを読みます。本人の確認には `supabase.auth.getUser()` を使い、改ざんされていないことを Supabase に確かめます。
+
+### 1.3 送信者と権限はサーバーが決める（重要）
 
 **顧客か担当者かは、サーバー側で判定します。** 画面から送られた送信者種別やユーザーIDは、権限の判定に使いません。
 
-- **顧客:** 会話を作るときに、サーバーがその会話専用のトークンを発行します。トークンは httpOnly・Secure・SameSite=Lax の Cookie に入れます。以降は、この Cookie で会話の持ち主かどうかを確認します。顧客が見たり送ったりできるのは、自分の会話だけです。
-- **担当者:** Supabase Auth のログイン情報（セッション）から、サーバーが本人のユーザーIDを取り出します。そのうえで、担当者の権限があるかを確認します。
-- **AI:** `sender_type: "ai"` のメッセージは、サーバーの中だけで作ります。外部のAPIから AI の発言を作ることはできません。
-- リクエストの本文やクエリに `sender_type`、`sender_id`、`user_id`、`operator_id`、`role` などが入っていても、**すべて無視します**。メッセージの `sender_type` と `sender_id` は、サーバーが判定した結果で決めます。
-- 同じ `/api/conversations/{id}/messages` を顧客も担当者も使います。どちらとして扱うかも、Cookie かログイン情報でサーバーが判定します。
+- サーバーは `getUser()` で取り出したユーザーIDだけを信用します。
+- **担当者と判定する条件:** 匿名ユーザーではないこと（`is_anonymous` が false）と、`operators` にそのユーザーIDが登録されていることの両方を、サーバー側で確認します。どちらかを満たさなければ、担当者用のAPIは `403 forbidden` を返します。
+- **会話の顧客と判定する条件:** `conversations.customer_user_id` が本人のユーザーIDと一致することです。顧客が見たり送ったりできるのは、自分の会話だけです。
+- `sender_type: "ai"` のメッセージは、サーバーの中だけで作ります。外部のAPIから AI の発言を作ることはできません。
+- リクエストの本文やクエリに `sender_type`、`sender_id`、`customer_user_id`、`user_id`、`operator_id`、`role` などが入っていても、**すべて無視します**。メッセージの `sender_type` と `sender_id` は、サーバーが判定した結果で決めます。
+- 同じ `/api/conversations/{id}/messages` を顧客も担当者も使います。どちらとして扱うかも、セッションと `operators` からサーバーが判定します。会話の顧客本人であれば、顧客として扱います。
 
-### 1.2 エラー
+### 1.4 DBへの書き込みと読み取り
+
+- `authenticated`（ブラウザのセッション）に許されているのは読み取り（select）だけです。RLS によって、顧客は自分の会話とそのメッセージ、担当者はすべての会話とメッセージを読めます。
+- 書き込み（会話の作成と状態の変更、メッセージの追加）は、API の中で service_role のクライアントを使って行います。service_role は RLS を通らないので、**書き込む前に必ず 1.3 の判定と会話の状態の確認をコードで行います**。service_role のキーはサーバーだけで使い、ブラウザには渡しません。
+- 削除と、メッセージの更新はできません（権限がありません）。
+
+### 1.5 Realtime
+
+- `conversations` と `messages` は `supabase_realtime` に登録済みです。画面はログイン中のクライアントで `postgres_changes` を購読します。
+  - 顧客: `messages` の INSERT（`conversation_id=eq.{id}`）と、`conversations` の UPDATE（`id=eq.{id}`）を購読します。
+  - 担当者: `conversations` の INSERT と UPDATE、開いている会話の `messages` の INSERT を購読します。
+- Realtime にも RLS がかかります。そのため、顧客には自分の会話のイベントしか届きません。
+- Realtime は表示を更新するためだけに使います。メッセージの送信や状態の変更は、必ずAPIを通します。
+
+### 1.6 エラー
 
 ```json
 { "error": { "code": "forbidden", "message": "この会話にはアクセスできません" } }
@@ -34,8 +69,8 @@
 | HTTP | code | どんなときか |
 | --- | --- | --- |
 | 400 | `invalid_request` | 入力が不正（本文が空、長すぎる など） |
-| 401 | `unauthorized` | 顧客の Cookie も担当者のログインもない |
-| 403 | `forbidden` | 他人の会話にアクセスした、担当者の権限がない |
+| 401 | `unauthorized` | Supabase のセッションがない、または無効 |
+| 403 | `forbidden` | 他人の会話にアクセスした、`operators` に登録されていない、匿名ユーザーが担当者用のAPIを呼んだ |
 | 404 | `not_found` | 会話が存在しない |
 | 409 | `invalid_status` | 今の状態ではその操作ができない |
 | 500 | `internal_error` | サーバー側のエラー |
@@ -44,11 +79,9 @@
 
 ```
 ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(担当者が開始)──▶ operator_handling ──(担当者が完了)──▶ closed
-     │                                                                                              ▲
-     └──────────────────────────────(担当者が完了)─────────────────────────────────────────────────┘
 ```
 
-- `ai_handling` から `waiting_operator` へ移すのは、AIバックエンドだけです。顧客がメッセージを送ったときに、サーバーの中で判断します。理由は `handoff_reason` に保存します。
+- `ai_handling` から `waiting_operator` へ移すのは、AIバックエンドだけです。顧客がメッセージを送ったときに、サーバーの中で判断します。引き継ぐことは、AIの返信メッセージで顧客に伝えます。
 - `waiting_operator` から `operator_handling` へ移すのは、担当者の「対応開始」です。
 - `closed` へ移すのは、担当者の「対応完了」です。`ai_handling`、`waiting_operator`、`operator_handling` のどれからでも移せます。
 
@@ -58,7 +91,7 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `POST /api/conversations`
 
-- 認証: いりません。
+- 認証: 匿名ログインした顧客のセッションが必要です。匿名ではないユーザーは `403` になります。
 - 入力（`CreateConversationRequest`）
 
 ```json
@@ -67,18 +100,19 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `first_message` は省略できます。
 
+- サーバーの動き
+  - `customer_user_id` にセッションのユーザーIDを、`status` に `ai_handling` を入れて会話を作ります。
+  - `first_message` があるときは、そのメッセージを顧客として保存してからAIの返信を作ります。両方を `messages` に入れて返します。
 - 出力: `201 Created`（`CreateConversationResponse`）
-  - レスポンスと一緒に、顧客用トークンの Cookie を設定します。
-  - `first_message` があるときは、そのメッセージを保存してからAIの返信を作ります。両方を `messages` に入れて返します。
 
 ```json
 {
   "conversation": {
-    "id": "uuid", "status": "ai_handling", "assigned_operator_id": null,
-    "handoff_reason": null, "created_at": "…", "updated_at": "…", "closed_at": null
+    "id": "uuid", "customer_user_id": "anon-user-uuid", "status": "ai_handling",
+    "assigned_operator_id": null, "category": null, "created_at": "…"
   },
   "messages": [
-    { "id": "uuid", "conversation_id": "uuid", "sender_type": "customer", "sender_id": null, "content": "注文した鉢植えがまだ届きません", "created_at": "…" },
+    { "id": "uuid", "conversation_id": "uuid", "sender_type": "customer", "sender_id": "anon-user-uuid", "content": "注文した鉢植えがまだ届きません", "created_at": "…" },
     { "id": "uuid", "conversation_id": "uuid", "sender_type": "ai", "sender_id": null, "content": "ご不便をおかけしております…", "created_at": "…" }
   ]
 }
@@ -88,17 +122,17 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `GET /api/operator/conversations`
 
-- 認証: 担当者のログインが必要です。
+- 認証: 担当者（匿名ではなく、`operators` に登録済み）のセッションが必要です。
 - クエリ
   - `status`（任意）: 状態で絞り込みます。カンマ区切りで複数指定できます。例: `?status=waiting_operator,operator_handling`。省略すると `closed` 以外を返します。
-- 出力: `200 OK`（`ListConversationsResponse`）。`updated_at` の新しい順に並べます。
+- 出力: `200 OK`（`ListConversationsResponse`）。`created_at` の新しい順に並べます。
 
 ```json
 {
   "conversations": [
     {
-      "id": "uuid", "status": "waiting_operator", "assigned_operator_id": null,
-      "handoff_reason": "返金の相談のため", "created_at": "…", "updated_at": "…", "closed_at": null,
+      "id": "uuid", "customer_user_id": "anon-user-uuid", "status": "waiting_operator",
+      "assigned_operator_id": null, "category": null, "created_at": "…",
       "last_message": { "sender_type": "customer", "content": "返金できますか？", "created_at": "…" }
     }
   ]
@@ -109,10 +143,10 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `GET /api/conversations/{id}/messages`
 
-- 認証: その会話の顧客 Cookie か、担当者のログインが必要です。
+- 認証: その会話の顧客本人か、担当者のセッションが必要です。
 - クエリ
-  - `after`（任意）: ISO 8601 の日時です。これより後のメッセージだけを返します。定期的に新着を確認するときに使います。
-- 出力: `200 OK`（`ListMessagesResponse`）。`created_at` の古い順に並べます。
+  - `after`（任意）: ISO 8601 の日時です。これより後のメッセージだけを返します。Realtime が切れたあとに、抜けたメッセージを取り直すときに使います。
+- 出力: `200 OK`（`ListMessagesResponse`）。`created_at`、`id` の古い順に並べます。
 
 ```json
 {
@@ -127,26 +161,26 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `POST /api/conversations/{id}/messages`
 
-- 認証: その会話の顧客 Cookie か、担当者のログインが必要です。
-- 入力（`SendMessageRequest`）。`content` は1〜2000文字です。
+- 認証: その会話の顧客本人か、担当者のセッションが必要です。
+- 入力（`SendMessageRequest`）。`content` は前後の空白を除いて1〜2000文字です。
 
 ```json
 { "content": "注文番号は12345です" }
 ```
 
 - サーバーの動き
-  - `sender_type` と `sender_id` は、1.1 の判定結果で決めます（顧客なら `customer` と `null`、担当者なら `operator` と本人のユーザーID）。
+  - `sender_type` と `sender_id` は、1.3 の判定結果で決めます（顧客なら `customer` と本人のユーザーID、担当者なら `operator` と本人のユーザーID）。
   - 会話が `closed` のときは `409 invalid_status` を返します。
   - 担当者が送れるのは、自分が `assigned_operator_id` になっている `operator_handling` の会話だけです。それ以外は `409` か `403` を返します。
-  - 顧客が `ai_handling` の会話に送ったときは、AIの返信を作って `ai_reply` に入れます。AIが引き継ぎを判断したときは、会話を `waiting_operator` に変え、`handoff_reason` を保存します。
+  - 顧客が `ai_handling` の会話に送ったときは、AIの返信を作って `ai_reply` に入れます。AIが引き継ぎを判断したときは、会話を `waiting_operator` に変えます。
   - 顧客が `waiting_operator` か `operator_handling` の会話に送ったときは、保存だけします（`ai_reply` は `null`）。
 - 出力: `201 Created`（`SendMessageResponse`）
 
 ```json
 {
-  "message": { "id": "uuid", "sender_type": "customer", "content": "注文番号は12345です", "…": "…" },
-  "ai_reply": { "id": "uuid", "sender_type": "ai", "content": "担当者にお繋ぎします。少々お待ちください。", "…": "…" },
-  "conversation": { "id": "uuid", "status": "waiting_operator", "handoff_reason": "配送状況の個別確認が必要", "…": "…" }
+  "message": { "id": "uuid", "sender_type": "customer", "sender_id": "anon-user-uuid", "content": "注文番号は12345です", "…": "…" },
+  "ai_reply": { "id": "uuid", "sender_type": "ai", "sender_id": null, "content": "担当者にお繋ぎします。少々お待ちください。", "…": "…" },
+  "conversation": { "id": "uuid", "status": "waiting_operator", "…": "…" }
 }
 ```
 
@@ -154,7 +188,7 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `POST /api/operator/conversations/{id}/start`
 
-- 認証: 担当者のログインが必要です。
+- 認証: 担当者のセッションが必要です。
 - 入力: 本文はいりません。担当者IDは送りません。ログイン中の本人が担当になります。
 - サーバーの動き: `waiting_operator` の会話だけを `operator_handling` に変え、`assigned_operator_id` に本人のユーザーIDを入れます。2人が同時に押しても1人だけが担当になるよう、状態を確認しながら更新します（`WHERE status = 'waiting_operator'`）。それ以外の状態なら `409 invalid_status` を返します。
 - 出力: `200 OK`（`ConversationActionResponse`）
@@ -163,9 +197,9 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `POST /api/operator/conversations/{id}/close`
 
-- 認証: 担当者のログインが必要です。
+- 認証: 担当者のセッションが必要です。
 - 入力: 本文はいりません。
-- サーバーの動き: 会話を `closed` にして、`closed_at` に今の日時を入れます。
+- サーバーの動き: 会話の `status` を `closed` にします（完了日時の列はありません）。
   - `operator_handling` の会話を完了できるのは、`assigned_operator_id` の本人だけです。
   - `ai_handling` と `waiting_operator` の会話は、どの担当者でも完了できます。
   - すでに `closed` なら `409 invalid_status` を返します。
