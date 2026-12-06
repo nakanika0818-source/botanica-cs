@@ -63,12 +63,12 @@ export interface ConversationSummary extends Conversation {
 
 /** POST /api/conversations */
 export interface CreateConversationRequest {
-  /** 最初の問い合わせ文（任意） */
+  /** 最初の問い合わせ文。初回版では未対応（送ると 400）。会話を作ってから /messages に送る */
   first_message?: string;
 }
 export interface CreateConversationResponse {
   conversation: Conversation;
-  /** first_message を送った場合は、その顧客メッセージとAIの返信 */
+  /** 初回版では常に空の配列（first_message に対応したら、その顧客メッセージとAIの返信が入る） */
   messages: Message[];
 }
 

@@ -1,5 +1,6 @@
 /**
- * 会話とメッセージの保存。DB関数（supabase/chat_message_functions.sql）を service_role で呼ぶ。
+ * 会話とメッセージの保存。service_role で、メッセージは DB関数（supabase/chat_message_functions.sql）を呼び、
+ * 会話の作成は1行の INSERT で行う。
  * 確認と保存は DB 関数の中で1つのトランザクションとして行う（会話の行を FOR UPDATE でロックする）。
  * AIの返信は、生成が終わってから別の呼び出しで保存するので、Claude の呼び出し中にトランザクションは開いていない。
  */
@@ -27,6 +28,8 @@ export interface AiReplyToSave {
 }
 
 export interface ChatStore {
+  /** 顧客の会話を ai_handling で作る */
+  createConversation(customerUserId: string): Promise<Conversation>;
   /** 会話の所有者と状態を確かめ、顧客メッセージを保存する（closed なら保存しない） */
   insertCustomerMessage(
     conversationId: string,
@@ -43,6 +46,8 @@ export class ChatStoreError extends Error {
     this.name = "ChatStoreError";
   }
 }
+
+const CONVERSATION_COLUMNS = "id, customer_user_id, status, assigned_operator_id, category, created_at";
 
 const CUSTOMER_RESULTS = ["ok", "not_found", "forbidden", "closed"] as const;
 const AI_RESULTS = ["ok", "status_changed", "not_found"] as const;
@@ -62,6 +67,16 @@ function checkResult<T extends { result: string }>(
 /** service_role のクライアントで動く ChatStore */
 export function createSupabaseChatStore(db: SupabaseClient): ChatStore {
   return {
+    async createConversation(customerUserId) {
+      const { data, error } = await db
+        .from("conversations")
+        .insert({ customer_user_id: customerUserId, status: "ai_handling" })
+        .select(CONVERSATION_COLUMNS)
+        .single();
+      if (error || !data) throw new ChatStoreError("会話の作成", { cause: error });
+      return data as Conversation;
+    },
+
     async insertCustomerMessage(conversationId, customerUserId, content) {
       const { data, error } = await db.rpc("chat_insert_customer_message", {
         p_conversation_id: conversationId,

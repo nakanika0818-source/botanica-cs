@@ -31,6 +31,7 @@
 ### 1.2 ログインとセッション
 
 - **顧客:** 顧客チャット画面で Supabase Auth の匿名ログイン（`signInAnonymously()`）をしてから、APIを呼びます。匿名ユーザーのユーザーIDが `conversations.customer_user_id` になります。
+  - 会話の作成（3.1）だけは、有効なセッションがなければサーバーが匿名ログインし、発行したセッションを Cookie（`@supabase/ssr` と同じ形式）で返します。画面が先にログインしていなくても会話を始められます。
 - **担当者:** Supabase Auth で通常のログイン（匿名ではない）をします。
 - **同じセッションを使う:** ブラウザでは `@supabase/ssr` の `createBrowserClient` を使います。APIは Cookie に入ったそのセッションを、Realtime はそのクライアントをそのまま使います。APIのために別のトークンや Cookie を作ることはしません。
 - サーバーは `createServerClient` で Cookie からセッションを読みます。本人の確認には `supabase.auth.getUser()` を使い、改ざんされていないことを Supabase に確かめます。
@@ -93,19 +94,22 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
 
 `POST /api/conversations`
 
-- 認証: 匿名ログインした顧客のセッションが必要です。匿名ではないユーザーは `403` になります。
+- 認証: 匿名ログインした顧客のセッションを使います。
+  - 有効なセッションがなければ、サーバーが匿名ログインし、発行したセッションを `Set-Cookie` で返します。セッションがあれば、それをそのまま使います（新しいユーザーは作りません）。
+  - 匿名ではないユーザー（担当者など）は `403` になり、会話は作りません。
+  - 匿名ログインできなかったとき（匿名ログインが無効など）は `401`、Supabase Auth の障害のときは `500` です。どちらも会話は作りません。
 - 入力（`CreateConversationRequest`）
 
 ```json
 { "first_message": "注文した鉢植えがまだ届きません" }
 ```
 
-`first_message` は省略できます。
+**初回版では `first_message` に対応していません。** 送られた場合は `400 invalid_request` を返し、ログインも会話の作成もしません。本文は空か `{}` で送り、最初のメッセージは会話を作ってから `POST /api/conversations/{id}/messages`（3.4）で送ってください。
 
 - サーバーの動き
-  - `customer_user_id` にセッションのユーザーIDを、`status` に `ai_handling` を入れて会話を作ります。
-  - `first_message` があるときは、そのメッセージを顧客として保存してからAIの返信を作ります。両方を `messages` に入れて返します。
-- 出力: `201 Created`（`CreateConversationResponse`）
+  - `customer_user_id` にセッションのユーザーIDを、`status` に `ai_handling` を入れて会話を作ります。本文に `customer_user_id`、`status`、`category` などが入っていても使いません。
+  - 会話の保存に失敗したときは `500 internal_error` を返し、会話は返しません。匿名ログインはできているので、セッションの Cookie は返ります（再試行すると同じユーザーで作ります）。
+- 出力: `201 Created`（`CreateConversationResponse`）。初回版では `messages` は常に空の配列です。
 
 ```json
 {
@@ -113,10 +117,7 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
     "id": "uuid", "customer_user_id": "anon-user-uuid", "status": "ai_handling",
     "assigned_operator_id": null, "category": null, "created_at": "…"
   },
-  "messages": [
-    { "id": "uuid", "conversation_id": "uuid", "sender_type": "customer", "sender_id": "anon-user-uuid", "content": "注文した鉢植えがまだ届きません", "created_at": "…" },
-    { "id": "uuid", "conversation_id": "uuid", "sender_type": "ai", "sender_id": null, "content": "ご不便をおかけしております…", "created_at": "…" }
-  ]
+  "messages": []
 }
 ```
 
@@ -242,3 +243,7 @@ ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(
   - Claude を呼ぶのは「FAQで案内」のときだけです。渡すのは選ばれたFAQの質問と回答だけで、顧客の入力原文や注文番号は送りません。
   - 引き継ぎと対象外は、Claude を呼ばずに定型文を返します。
   - Claude が失敗したとき（通信エラー、拒否、途中で切れた、空の応答、FAQにない数字が入った）は、FAQの回答原文を返します。
+- テスト用の設定 `AI_REPLY_MODE=faq_original`（サーバー専用の環境変数）
+  - これを指定すると、APIキーがあっても Claude を呼ばず、「FAQで案内」のときはFAQの回答原文をそのまま返します。引き継ぎと対象外は、いつもの定型文です。
+  - 結合テストなど、Claude の料金をかけずに実際の保存まで確かめたいときに、そのテストで起動するサーバーにだけ指定します（例: `AI_REPLY_MODE=faq_original npx next start`）。`.env.local` や本番の環境変数には入れないでください。
+  - 指定しないとき（通常）は、`ANTHROPIC_API_KEY` と `CLAUDE_MODEL` があれば Claude で、なければ定型文で返信します。
