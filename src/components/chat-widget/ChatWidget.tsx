@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import type { Conversation, Message } from "@/lib/chat-types";
+import type { Conversation, ConversationStatus, Message } from "@/lib/chat-types";
 import {
   ChatApiError,
   MAX_CONTENT_LENGTH,
@@ -20,24 +20,63 @@ import {
   type ChatClientMode,
 } from "./chat-client-mode";
 import { STATUS_DISPLAY } from "./chat-status";
-import { MOCK_API_SCENARIOS } from "./mock-api-fetch";
+import { MOCK_API_SCENARIOS, mockOperator } from "./mock-api-fetch";
+import { mockRealtimeControl, useMockRealtimeInfo } from "./mock-realtime";
 import { mockDemo } from "./mock-chat-client";
 
 const WELCOME_TEXT =
   "こんにちは。BOTANICAのAIアシスタントです。スキンケア商品、ご注文や配送について、お気軽にご質問ください。";
 
-/** id で重複を除き、古い順に並べる（APIの応答と Realtime の両方で届いても1件にする） */
-function mergeMessages(current: Message[], incoming: Message[]): Message[] {
-  const byId = new Map(current.map((m) => [m.id, m]));
-  for (const m of incoming) byId.set(m.id, m);
-  return [...byId.values()].sort(
-    (a, b) =>
-      a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id),
+/** ai_reply_failed のとき、保存済みの質問を画面に残すための仮のID。本物（Realtime・履歴の読み直し）が届いたら置き換える */
+const LOCAL_ID_PREFIX = "local-";
+
+function compareMessages(a: Message, b: Message): number {
+  return (
+    Date.parse(a.created_at) - Date.parse(b.created_at) ||
+    a.created_at.localeCompare(b.created_at) ||
+    a.id.localeCompare(b.id)
   );
 }
 
-/** ai_reply_failed のとき、保存済みの質問を画面に残すための仮のID（Realtime の購読を入れたら本物と置き換える） */
-const LOCAL_ID_PREFIX = "local-";
+/**
+ * メッセージIDで重複を除き、古い順に並べる。
+ * 送信APIの応答・Realtime・履歴の読み直しのどれで届いても、同じメッセージは1件だけ表示する。
+ * 表示中の会話以外のメッセージは入れない。
+ */
+function mergeMessages(current: Message[], incoming: Message[], conversationId?: string): Message[] {
+  const byId = new Map(current.map((m) => [m.id, m]));
+  for (const m of incoming) {
+    if (conversationId && m.conversation_id !== conversationId) continue;
+    if (!m.id.startsWith(LOCAL_ID_PREFIX) && m.sender_type === "customer") {
+      // 保存済みの質問の仮表示を、本物のメッセージで置き換える
+      const local = [...byId.values()].find(
+        (x) => x.id.startsWith(LOCAL_ID_PREFIX) && x.content === m.content && x.conversation_id === m.conversation_id,
+      );
+      if (local) byId.delete(local.id);
+    }
+    byId.set(m.id, m);
+  }
+  return [...byId.values()].sort(compareMessages);
+}
+
+/** 状態は ai_handling → waiting_operator → operator_handling → closed の順にしか進まない */
+const STATUS_ORDER: Record<ConversationStatus, number> = {
+  ai_handling: 0,
+  waiting_operator: 1,
+  operator_handling: 2,
+  closed: 3,
+};
+
+/**
+ * 会話の新しい状態を反映する。送信APIの応答・Realtime・履歴の読み直しが前後して届いても、
+ * 古い状態に戻さない（例: 担当者対応中のあとに、送信前の「担当者待ち」の応答が届いた場合）
+ */
+function mergeConversation(current: Conversation | null, next: Conversation): Conversation | null {
+  if (!current || current.id !== next.id) return current;
+  return STATUS_ORDER[next.status] < STATUS_ORDER[current.status] ? current : next;
+}
+
+type Connection = "connecting" | "connected" | "disconnected";
 
 /** ai_reply_failed のときの案内（サーバーの message の前に出す） */
 const SAVED_WITHOUT_REPLY_TITLE = "ご質問は保存済みです";
@@ -70,6 +109,8 @@ export function ChatWidget({
   const [sendingText, setSendingText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
+  /** Realtime の接続状態（会話ごと。会話が変わったら「接続中」から始める） */
+  const [connection, setConnection] = useState<{ conversationId: string; state: Connection } | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const listEndRef = useRef<HTMLDivElement>(null);
@@ -82,17 +123,54 @@ export function ChatWidget({
   const isSending = sendingText !== null;
   const isAiThinking = isSending && status === "ai_handling";
 
-  // Realtime で届く担当者のメッセージや状態の変化を受け取る（API接続では次の工程で追加する。今は demo だけ）
+  const connectionState: Connection =
+    connection && connection.conversationId === conversationId ? connection.state : "connecting";
+
+  // 表示中の会話だけを Realtime で購読する。担当者の返信（messages の追加）と状態の変化（conversations の更新）を受け取る。
+  // 購読が有効になったとき（初回と再接続のたび）に履歴を読み直し、接続の切れ目に届いたメッセージを取りこぼさない。
+  // 会話が変わったとき・チャットを閉じたとき・画面を離れたときは、前の購読を解除する。
   useEffect(() => {
-    if (!conversationId || !client.subscribe) return;
-    return client.subscribe(conversationId, (event) => {
-      if (event.type === "message") {
-        setMessages((current) => mergeMessages(current, [event.message]));
-      } else {
-        setConversation(event.conversation);
+    if (!open || !conversationId || !client.subscribe) return;
+    let active = true;
+    let syncSeq = 0;
+
+    async function sync(id: string) {
+      if (!client.listMessages) return;
+      const seq = ++syncSeq;
+      try {
+        const res = await client.listMessages(id);
+        if (!active || seq !== syncSeq) return;
+        setConversation((current) => mergeConversation(current, res.conversation));
+        setMessages((current) => mergeMessages(current, res.messages, id));
+      } catch {
+        // 読み直せなくても、次の再接続でもう一度読み直す
       }
+    }
+
+    const unsubscribe = client.subscribe(conversationId, {
+      onEvent(event) {
+        if (!active) return;
+        if (event.type === "message") {
+          setMessages((current) => mergeMessages(current, [event.message], conversationId));
+        } else {
+          setConversation((current) => mergeConversation(current, event.conversation));
+        }
+      },
+      onConnected() {
+        if (!active) return;
+        setConnection({ conversationId, state: "connected" });
+        void sync(conversationId);
+      },
+      onDisconnected() {
+        if (!active) return;
+        setConnection({ conversationId, state: "disconnected" });
+      },
     });
-  }, [client, conversationId]);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [client, conversationId, open]);
 
   // 新しいメッセージが来たら一番下まで送る
   useEffect(() => {
@@ -151,11 +229,12 @@ export function ChatWidget({
     // 2. 同じブラウザのセッション（Cookie）のまま、質問を送る
     try {
       const res = await client.sendMessage(conversationIdToSend, { content: text });
-      setConversation(res.conversation);
+      setConversation((current) => mergeConversation(current, res.conversation));
       setMessages((current) =>
         mergeMessages(
           current,
           res.ai_reply ? [res.message, res.ai_reply] : [res.message],
+          conversationIdToSend,
         ),
       );
     } catch (e) {
@@ -178,7 +257,18 @@ export function ChatWidget({
         content: text,
         created_at: new Date().toISOString(),
       };
-      setMessages((current) => mergeMessages(current, [local]));
+      // Realtime で本物がすでに届いていれば、仮の表示は足さない（同じ質問を2回出さない）
+      setMessages((current) =>
+        current.some(
+          (m) =>
+            !m.id.startsWith(LOCAL_ID_PREFIX) &&
+            m.sender_type === "customer" &&
+            m.conversation_id === conversationIdSent &&
+            m.content === text,
+        )
+          ? current
+          : mergeMessages(current, [local]),
+      );
       setNotice({ title: SAVED_WITHOUT_REPLY_TITLE, message: errorMessage(e) });
       return;
     }
@@ -259,9 +349,17 @@ export function ChatWidget({
 
       {/* 状態の表示 */}
       <StatusBar tone={display.tone} label={display.label} description={display.description} />
+      {conversationId && client.subscribe && connectionState === "disconnected" && !isClosed && (
+        <p
+          role="status"
+          className="border-b border-[var(--bc-ivory-dark)] bg-[var(--bc-amber-soft)] px-4 py-1.5 text-xs text-[var(--bc-ink)]"
+        >
+          接続が切れました。再接続すると、最新のメッセージを表示します。
+        </p>
+      )}
 
       {mode === "demo" && <MockDemoPanel conversation={conversation} />}
-      {mode === "mock-api" && <MockApiPanel />}
+      {mode === "mock-api" && <MockApiPanel conversation={conversation} />}
 
       {/* メッセージ一覧 */}
       <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4">
@@ -520,8 +618,12 @@ function MockDemoPanel({ conversation }: { conversation: Conversation | null }) 
   );
 }
 
-/** 模擬通信のときだけ出す、応答を切り替える言葉の一覧 */
-function MockApiPanel() {
+/** 模擬通信のときだけ出す、応答を切り替える言葉の一覧と、担当者・接続の模擬操作 */
+function MockApiPanel({ conversation }: { conversation: Conversation | null }) {
+  const info = useMockRealtimeInfo();
+  const id = conversation?.id;
+  const buttonClass =
+    "min-h-9 rounded-lg border border-[var(--bc-green)]/40 bg-white px-3 text-[var(--bc-green)] disabled:opacity-40";
   return (
     <details className="border-b border-dashed border-[var(--bc-ivory-dark)] bg-white/50 px-4 py-1.5 text-xs text-[var(--bc-muted)]">
       <summary className="cursor-pointer py-1 select-none">模擬通信中（APIには接続していません）</summary>
@@ -533,6 +635,35 @@ function MockApiPanel() {
         ))}
         <li>それ以外: AIの返信（ai_handling のまま）</li>
       </ul>
+      <p className="mt-2" data-testid="mock-realtime-info">
+        模擬Realtime：{info.online ? "接続中" : "切断中"}・購読 {info.subscriptions}件
+        {info.subscribedIds.length > 0 && `（${info.subscribedIds.map((x) => `…${x.slice(-4)}`).join("、")}）`}
+      </p>
+      <div className="mt-2 mb-1 flex flex-wrap gap-2">
+        <button type="button" className={buttonClass} disabled={!id} onClick={() => id && mockOperator.start(id)}>
+          担当者が対応開始
+        </button>
+        <button type="button" className={buttonClass} disabled={!id} onClick={() => id && mockOperator.reply(id)}>
+          担当者が返信
+        </button>
+        <button type="button" className={buttonClass} disabled={!id} onClick={() => id && mockOperator.close(id)}>
+          担当者が対応完了
+        </button>
+        <button
+          type="button"
+          className={buttonClass}
+          disabled={!id}
+          onClick={() => id && mockRealtimeControl.redeliverLatest(id)}
+        >
+          最新メッセージを再送（重複）
+        </button>
+        <button type="button" className={buttonClass} disabled={!info.online} onClick={mockRealtimeControl.disconnect}>
+          接続を切る
+        </button>
+        <button type="button" className={buttonClass} disabled={info.online} onClick={mockRealtimeControl.reconnect}>
+          再接続
+        </button>
+      </div>
     </details>
   );
 }

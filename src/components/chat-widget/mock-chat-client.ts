@@ -230,10 +230,12 @@ export const mockChatClient: CustomerChatClient = {
     return { message, ai_reply: null, conversation: { ...conversation } };
   },
 
-  subscribe(conversationId, onEvent) {
+  subscribe(conversationId, handlers) {
     const set = listeners.get(conversationId) ?? new Set();
+    const onEvent = (event: ChatEvent) => handlers.onEvent(event);
     set.add(onEvent);
     listeners.set(conversationId, set);
+    handlers.onConnected();
     return () => {
       set.delete(onEvent);
     };
