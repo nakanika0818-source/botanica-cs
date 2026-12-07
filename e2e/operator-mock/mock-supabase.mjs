@@ -1,7 +1,8 @@
-// 担当者画面の模擬テスト用：Supabase Auth / PostgREST / DB関数（supabase/operator_action_functions.sql）の最小限の模擬サーバー。
+// 担当者画面の模擬テスト用：Supabase Auth / PostgREST / DB関数（supabase/operator_action_functions.sql）/
+// Realtime（postgres_changes）の最小限の模擬サーバー。
 // 実際の Supabase には接続しない。データはメモリだけに持ち、終了すると消える。
 // ログイン情報・キーはすべて架空のもの（キーは起動のたびにランダムに作る）。
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:https";
 
 /** 架空の担当者・ユーザー（実在しない。example.com はテスト用の予約ドメイン） */
@@ -106,15 +107,59 @@ export async function startMockSupabase({ port, tls }) {
   const canReadAll = (c) => c.kind === "service" || (c.kind === "user" && OPERATORS.has(c.userId));
   const findConv = (id) => data.conversations.find((c) => c.id === id);
 
+  // ---- Realtime（Phoenix の WebSocket。realtime-js の vsn 2.0.0 の JSON 形式だけ）----
+  // RLS の模擬：担当者はすべての行、それ以外は自分の会話とそのメッセージだけを受け取る。
+  const realtime = {
+    paused: false,
+    /** 開いている WebSocket の接続 */
+    sockets: new Set(),
+    /** 接続の記録（メモリだけ）。apikey の種類と、購読したユーザー */
+    log: [],
+    nextBindingId: 1,
+  };
+  const userFromToken = (token) => sessions.get(token)?.userId ?? null;
+  function canSeeRow(userId, table, row) {
+    if (!userId) return false;
+    if (OPERATORS.has(userId)) return true;
+    const conv = findConv(table === "messages" ? row.conversation_id : row.id);
+    return conv?.customer_user_id === userId;
+  }
+  /** postgres_changes の filter（"列=eq.値" だけ）に合うか */
+  function matchesFilter(filter, row) {
+    if (!filter) return true;
+    const m = /^([a-z_]+)=eq\.(.+)$/.exec(filter);
+    return Boolean(m) && String(row[m[1]]) === m[2];
+  }
+  /** 行の変更を、購読していて読める接続にだけ届ける（Realtime の代わり） */
+  function notify(table, type, record) {
+    if (realtime.paused) return;
+    const columns = Object.keys(record).map((name) => ({ name, type: "text" }));
+    for (const ws of realtime.sockets) {
+      for (const ch of ws.channels.values()) {
+        if (!canSeeRow(ch.userId, table, record)) continue;
+        const ids = ch.bindings
+          .filter((b) => b.table === table && (b.event === "*" || b.event === type) && matchesFilter(b.filter, record))
+          .map((b) => b.id);
+        if (ids.length === 0) continue;
+        ws.send([null, null, ch.topic, "postgres_changes", {
+          ids,
+          data: { schema: "public", table, commit_timestamp: new Date().toISOString(), type, record, old_record: null, columns, errors: null },
+        }]);
+      }
+    }
+  }
+  const notifyConversation = (c, type = "UPDATE") => notify("conversations", type, { ...c });
+
   // supabase/operator_action_functions.sql と同じ判定
   const rpc = {
-    chat_operator_start({ p_conversation_id, p_operator_id }) {
+    chat_operator_start({ p_conversation_id, p_operator_id }, { silent = false } = {}) {
       if (!OPERATORS.has(p_operator_id)) return { result: "not_operator" };
       const c = findConv(p_conversation_id);
       if (!c) return { result: "not_found" };
       if (c.status !== "waiting_operator") return { result: "invalid_status", conversation: { ...c } };
       c.status = "operator_handling";
       c.assigned_operator_id = p_operator_id;
+      if (!silent) notifyConversation(c);
       return { result: "ok", conversation: { ...c } };
     },
     chat_insert_operator_message({ p_conversation_id, p_operator_id, p_content }) {
@@ -129,6 +174,7 @@ export async function startMockSupabase({ port, tls }) {
         content: p_content, created_at: new Date().toISOString(),
       };
       data.messages.push(message);
+      notify("messages", "INSERT", message);
       return { result: "ok", message, conversation: { ...c } };
     },
     chat_operator_close({ p_conversation_id, p_operator_id }) {
@@ -138,6 +184,7 @@ export async function startMockSupabase({ port, tls }) {
       if (c.status === "closed") return { result: "invalid_status", conversation: { ...c } };
       if (c.status === "operator_handling" && c.assigned_operator_id !== p_operator_id) return { result: "forbidden" };
       c.status = "closed";
+      notifyConversation(c);
       return { result: "ok", conversation: { ...c } };
     },
   };
@@ -227,6 +274,88 @@ export async function startMockSupabase({ port, tls }) {
     reply(404, { message: `mock: not implemented ${req.method} ${url.pathname}` });
   });
 
+  server.on("upgrade", (req, socket) => {
+    const url = new URL(req.url, `https://localhost:${port}`);
+    const apikey = url.searchParams.get("apikey") ?? "";
+    realtime.log.push({
+      path: url.pathname,
+      apikey: apikey === publishableKey ? "publishable" : apikey === secretKey ? "secret" : "other",
+      refused: realtime.paused,
+    });
+    requests.push({ method: "WS", path: url.pathname, caller: "anon", fromBrowser: Boolean(req.headers.origin), usedSecret: apikey === secretKey });
+    // 接続が切れている間（pauseRealtime）と、Publishable key 以外は受け付けない
+    if (realtime.paused || url.pathname !== "/realtime/v1/websocket" || apikey !== publishableKey) {
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const ws = createRealtimeConnection(socket);
+    realtime.sockets.add(ws);
+    socket.on("close", () => realtime.sockets.delete(ws));
+    socket.on("error", () => realtime.sockets.delete(ws));
+  });
+
+  /** 1本の WebSocket 接続。Phoenix のメッセージ [join_ref, ref, topic, event, payload] をやりとりする */
+  function createRealtimeConnection(socket) {
+    const ws = {
+      channels: new Map(), // topic -> { topic, joinRef, userId, bindings }
+      send(message) {
+        if (!socket.destroyed) socket.write(encodeFrame(Buffer.from(JSON.stringify(message)), 0x1));
+      },
+      /** 前触れなく切る（ブラウザからは異常な切断に見え、自動で再接続を試みる） */
+      close() {
+        realtime.sockets.delete(ws);
+        socket.destroy();
+      },
+    };
+    const reply = (joinRef, ref, topic, response = {}, status = "ok") =>
+      ws.send([joinRef, ref, topic, "phx_reply", { status, response }]);
+
+    function handle([joinRef, ref, topic, event, payload]) {
+      if (topic === "phoenix" && event === "heartbeat") return reply(null, ref, topic);
+      if (event === "phx_join") {
+        const bindings = (payload?.config?.postgres_changes ?? []).map((b) => ({
+          id: realtime.nextBindingId++, event: b.event, schema: b.schema, table: b.table, ...(b.filter ? { filter: b.filter } : {}),
+        }));
+        const userId = userFromToken(payload?.access_token);
+        ws.channels.set(topic, { topic, joinRef, userId, bindings });
+        realtime.log.push({ joined: topic, userId, bindings: bindings.length });
+        return reply(joinRef, ref, topic, { postgres_changes: bindings });
+      }
+      if (event === "access_token") {
+        const ch = ws.channels.get(topic);
+        if (ch) ch.userId = userFromToken(payload?.access_token);
+        return reply(joinRef, ref, topic);
+      }
+      if (event === "phx_leave") {
+        ws.channels.delete(topic);
+        realtime.log.push({ left: topic });
+        return reply(joinRef, ref, topic);
+      }
+      return reply(joinRef, ref, topic);
+    }
+
+    let buffer = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      for (;;) {
+        const frame = decodeFrame(buffer);
+        if (!frame) break;
+        buffer = buffer.subarray(frame.length);
+        if (frame.opcode === 0x8) {
+          socket.end(encodeFrame(Buffer.alloc(0), 0x8));
+          return;
+        }
+        if (frame.opcode === 0x9) socket.write(encodeFrame(frame.payload, 0xa));
+        if (frame.opcode === 0x1) {
+          try { handle(JSON.parse(frame.payload.toString("utf8"))); } catch { /* 形の違うメッセージは無視する */ }
+        }
+      }
+    });
+    return ws;
+  }
+
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", resolve);
@@ -236,10 +365,128 @@ export async function startMockSupabase({ port, tls }) {
     url: `https://localhost:${port}`,
     publishableKey,
     secretKey,
-    /** 画面の外で、担当者Bが先に対応開始する（409 の確認用） */
-    startAsOtherOperator: (id) => rpc.chat_operator_start({ p_conversation_id: id, p_operator_id: MOCK_USERS.operatorB.id }),
+    /**
+     * 画面の外で、担当者Bが先に対応開始する（409 の確認用）。
+     * Realtime の通知が画面に届く前に「対応開始」を押した場合を再現するため、通知はしない
+     */
+    startAsOtherOperator: (id) =>
+      rpc.chat_operator_start({ p_conversation_id: id, p_operator_id: MOCK_USERS.operatorB.id }, { silent: true }),
+
+    // ---- 顧客側・AIバックエンド側の変更の再現（本番では顧客チャットの API で行われる）----
+    /** 顧客が新しい会話を作り、最初の質問を送る。silent なら Realtime で通知しない */
+    customerStartsConversation(n, content, { silent = false } = {}) {
+      const c = {
+        id: conversationId(n), customer_user_id: customerId(n), status: "ai_handling",
+        assigned_operator_id: null, category: null, created_at: new Date().toISOString(),
+      };
+      data.conversations.push(c);
+      if (!silent) notifyConversation(c, "INSERT");
+      this.customerSends(c.id, content, { silent });
+      return c;
+    },
+    /** 顧客がメッセージを送る */
+    customerSends(id, content, { silent = false } = {}) {
+      const c = findConv(id);
+      const m = {
+        id: randomUUID(), conversation_id: id, sender_type: "customer", sender_id: c.customer_user_id,
+        content, created_at: new Date().toISOString(),
+      };
+      data.messages.push(m);
+      if (!silent) notify("messages", "INSERT", m);
+      return m;
+    },
+    /** AIが引き継ぎを判断し、担当者待ちにする（AIの返信の保存と状態の変更） */
+    aiHandsOff(id, { silent = false } = {}) {
+      const c = findConv(id);
+      const m = {
+        id: randomUUID(), conversation_id: id, sender_type: "ai", sender_id: null,
+        content: "担当者にお繋ぎします。少々お待ちください。", created_at: new Date().toISOString(),
+      };
+      data.messages.push(m);
+      c.status = "waiting_operator";
+      c.category = c.category ?? "その他";
+      if (!silent) {
+        notify("messages", "INSERT", m);
+        notifyConversation(c);
+      }
+    },
+
+    // ---- Realtime の接続の模擬 ----
+    /** 接続を切る。再開するまで、新しい接続は断り、変更も届けない（本物と同じく、あとから再送しない） */
+    pauseRealtime() {
+      realtime.paused = true;
+      for (const ws of [...realtime.sockets]) ws.close();
+    },
+    resumeRealtime() {
+      realtime.paused = false;
+    },
+    /** 今の購読の状況（開いている接続と、参加中のチャンネル） */
+    realtimeInfo: () => ({
+      sockets: realtime.sockets.size,
+      channels: [...realtime.sockets].flatMap((ws) =>
+        [...ws.channels.values()].map((c) => ({
+          topic: c.topic,
+          userId: c.userId,
+          /** "テーブル:イベント:filter" の一覧 */
+          bindings: c.bindings.map((x) => `${x.table}:${x.event}:${x.filter ?? ""}`),
+        })),
+      ),
+      log: structuredClone(realtime.log),
+    }),
+
     snapshot: () => structuredClone({ ...data, requests }),
     reset: () => { data = initialData(); sessions.clear(); requests.length = 0; },
-    close: () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); }),
+    close: () =>
+      new Promise((resolve) => {
+        for (const ws of [...realtime.sockets]) ws.close();
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
   };
+}
+
+// ---- WebSocket のフレーム（RFC 6455 の、このテストで使う範囲だけ）----
+
+/** サーバーから送るフレーム（マスクなし・分割なし） */
+function encodeFrame(payload, opcode) {
+  const len = payload.length;
+  let header;
+  if (len < 126) header = Buffer.from([0x80 | opcode, len]);
+  else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+/** ブラウザから届いたフレームを1つ読む。まだ全部届いていなければ null */
+function decodeFrame(buf) {
+  if (buf.length < 2) return null;
+  const opcode = buf[0] & 0x0f;
+  const masked = (buf[1] & 0x80) !== 0;
+  let len = buf[1] & 0x7f;
+  let offset = 2;
+  if (len === 126) {
+    if (buf.length < 4) return null;
+    len = buf.readUInt16BE(2);
+    offset = 4;
+  } else if (len === 127) {
+    if (buf.length < 10) return null;
+    len = Number(buf.readBigUInt64BE(2));
+    offset = 10;
+  }
+  const maskLength = masked ? 4 : 0;
+  if (buf.length < offset + maskLength + len) return null;
+  const mask = masked ? buf.subarray(offset, offset + 4) : null;
+  offset += maskLength;
+  const payload = Buffer.from(buf.subarray(offset, offset + len));
+  if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+  return { opcode, payload, length: offset + len };
 }

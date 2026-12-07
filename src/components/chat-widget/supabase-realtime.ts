@@ -11,65 +11,9 @@
  *   そのたびに onConnected を呼び、画面に履歴を読み直してもらう（切れている間のメッセージを取りこぼさない）。
  */
 import type { RealtimeChannel } from "@supabase/supabase-js";
-import {
-  CONVERSATION_STATUSES,
-  SENDER_TYPES,
-  type Conversation,
-  type Message,
-} from "@/lib/chat-types";
+import { toConversation, toMessage } from "@/lib/realtime-rows";
 import { getBrowserSupabase } from "@/lib/supabase/browser";
 import type { ChatRealtimeSource } from "./chat-client";
-
-const isString = (v: unknown): v is string => typeof v === "string";
-const isNullableString = (v: unknown): v is string | null => v === null || typeof v === "string";
-
-/** Realtime の行が messages の形かを確かめる */
-export function toMessage(row: unknown): Message | null {
-  const r = row as Record<string, unknown> | null;
-  if (
-    !r ||
-    !isString(r.id) ||
-    !isString(r.conversation_id) ||
-    !(SENDER_TYPES as readonly unknown[]).includes(r.sender_type) ||
-    !isNullableString(r.sender_id) ||
-    !isString(r.content) ||
-    !isString(r.created_at)
-  ) {
-    return null;
-  }
-  return {
-    id: r.id,
-    conversation_id: r.conversation_id,
-    sender_type: r.sender_type as Message["sender_type"],
-    sender_id: r.sender_id,
-    content: r.content,
-    created_at: r.created_at,
-  };
-}
-
-/** Realtime の行が conversations の形かを確かめる */
-export function toConversation(row: unknown): Conversation | null {
-  const r = row as Record<string, unknown> | null;
-  if (
-    !r ||
-    !isString(r.id) ||
-    !isString(r.customer_user_id) ||
-    !(CONVERSATION_STATUSES as readonly unknown[]).includes(r.status) ||
-    !isNullableString(r.assigned_operator_id) ||
-    !isNullableString(r.category) ||
-    !isString(r.created_at)
-  ) {
-    return null;
-  }
-  return {
-    id: r.id,
-    customer_user_id: r.customer_user_id,
-    status: r.status as Conversation["status"],
-    assigned_operator_id: r.assigned_operator_id,
-    category: r.category,
-    created_at: r.created_at,
-  };
-}
 
 export function createSupabaseRealtime(): ChatRealtimeSource {
   return {

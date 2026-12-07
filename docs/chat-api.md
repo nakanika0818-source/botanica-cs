@@ -61,7 +61,8 @@
 
 - `conversations` と `messages` は `supabase_realtime` に登録済みです。画面はログイン中のクライアントで `postgres_changes` を購読します。
   - 顧客: `messages` の INSERT（`conversation_id=eq.{id}`）と、`conversations` の UPDATE（`id=eq.{id}`）を購読します。
-  - 担当者: `conversations` の INSERT と UPDATE、開いている会話の `messages` の INSERT を購読します。
+  - 担当者: `conversations` の INSERT と UPDATE、開いている会話の `messages` の INSERT（`conversation_id=eq.{id}`）を購読します。会話を切り替えたら、前の会話の購読を解除します。
+- 購読が有効になったとき（初回と、接続が切れたあとの再接続のたび）は、APIで読み直して、切れている間の変更を補います（顧客は会話履歴、担当者は一覧と開いている会話）。APIの応答と Realtime で同じメッセージが届くことがあるので、画面はメッセージIDで重複を除きます。
 - Realtime にも RLS がかかります。そのため、顧客には自分の会話のイベントしか届きません。
 - Realtime は表示を更新するためだけに使います。メッセージの送信や状態の変更は、必ずAPIを通します。
 
