@@ -1,36 +1,351 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# BOTANICA カスタマーサポート チャット（案件4）
 
-## Getting Started
+スキンケアブランド「BOTANICA（ボタニカ）」の、問い合わせ対応チャットです。
 
-First, run the development server:
+- **顧客**は、サイト上のチャットで質問します。FAQで答えられる質問には、AIアシスタントがFAQに基づいて自動で回答します。
+- 個別の対応が必要な問い合わせは、**担当者**に引き継ぎます。担当者は担当者画面で会話を確認し、対応を開始して返信し、完了にします。
+- 回答の根拠は、Supabase に登録した FAQ（`public.faqs`）だけです。FAQにないことは推測で答えません。
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+技術構成：Next.js 16（App Router）、React 19、Supabase（Auth・Postgres・Realtime）、Claude API（任意。FAQ回答の文面を整える）
+
+API の詳しい仕様は [`docs/chat-api.md`](docs/chat-api.md) にあります。
+
+---
+
+## 1. 画面の使い方
+
+### 顧客画面 `/`
+
+1. 右下の「チャットで相談」を押すと、チャットが開きます。
+2. 質問を入力して「送信」を押します。最初の送信のときに、匿名ログインと会話の作成をサーバーが自動で行います（会員登録は不要です）。
+3. AIアシスタントの返信が表示されます。担当者に引き継がれた場合は、画面上部の状態が次のように変わります。
+
+| 状態 | 見出し | 説明 |
+| --- | --- | --- |
+| AI対応中 | AIが回答中 | AIアシスタントがお答えします |
+| 担当者待ち | 担当者の確認待ち | お問い合わせを受け付けました。担当者が順次確認します。 |
+| 担当者対応中 | 担当者が対応中 | 担当者がお答えします |
+| 完了 | 対応完了 | このご相談は対応完了となりました |
+
+- 担当者待ちの表示は、営業時間内・時間外で共通です。時間外であることは、AIの返信本文で案内します（[3.3](#33-営業時間外の扱い)）。
+- 担当者の返信や状態の変化は、再読み込みしなくても画面に反映されます（Realtime）。
+
+### 担当者画面 `/operator`
+
+1. `/operator` を開くとログイン画面になります。担当者として登録済みのメールアドレスとパスワードでログインします（登録方法は [2.2](#22-supabase-の準備) の手順 5）。
+2. 問い合わせ一覧で、状態ごとに絞り込めます（例：「担当者待ち」「すべて」）。
+3. 会話を選ぶと履歴が表示されます。
+   - 担当者待ちの会話：「対応開始」を押すと自分の担当になります。ほかの担当者が先に開始していた場合は、その旨が表示されます。
+   - 自分が担当している会話：返信を送れます。終わったら「対応完了」を押します。
+4. 新しい問い合わせ、担当者待ちへの引き継ぎ、顧客の追加メッセージは、自動で一覧と履歴に反映されます。通知が届かなかったときは「最新の状態に更新」で読み直せます。
+
+---
+
+## 2. ローカルでの起動
+
+### 2.1 必要なもの
+
+- Node.js（v24 で確認）
+- Supabase のプロジェクト（[2.2](#22-supabase-の準備)）
+- Claude API のキー（任意。なければ定型文で返信します）
+
+### 2.2 Supabase の準備
+
+Supabase の SQL Editor で、次の順に実行します。1〜2 は教材で配布された SQL、3〜5 はこのリポジトリの `supabase/` にある SQL です。
+
+1. **Authentication の設定で、匿名ログイン（Anonymous sign-ins）を有効にします。** 顧客は匿名ユーザーとして会話を作ります。
+2. 教材の SQL を実行します。
+   - `BOTANICA_faq_setup.sql`：`faqs` テーブルと FAQ 18件
+   - `BOTANICA_chat_setup.sql`：`operators`・`conversations`・`messages` テーブル、RLS、Realtime への登録
+3. `supabase/operator_read_policy_hardening.sql`：担当者の閲覧ポリシーに「匿名ユーザーでないこと」を明示します。
+4. `supabase/chat_message_functions.sql`：顧客メッセージとAIの返信を保存する DB 関数
+5. `supabase/operator_action_functions.sql`：担当者の対応開始・返信・対応完了の DB 関数
+
+担当者を登録するには、Authentication でメールアドレスとパスワードのユーザーを作り、そのユーザーIDを `operators` に入れます。
+
+```sql
+insert into public.operators (user_id) values ('<Authentication で作ったユーザーの ID>');
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+### 2.3 環境変数
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+プロジェクトの直下に `.env.local` を作ります。`.env*` は `.gitignore` に入っているので、コミットされません。**実際のキーは、このファイル以外（README、ソースコード、チャットなど）に書かないでください。**
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```sh
+# --- 必須 ---
+# サーバー専用（NEXT_PUBLIC_ を付けない）。FAQ の読み取りと、会話・メッセージの書き込みに使う
+SUPABASE_URL=https://<project-ref>.supabase.co
+SUPABASE_SECRET_KEY=sb_secret_xxxxxxxxxxxxxxxx
 
-## Learn More
+# ブラウザにも渡る値。ログインのセッションと Realtime に使う（SUPABASE_URL と同じプロジェクトにする）
+NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_xxxxxxxxxxxxxxxx
 
-To learn more about Next.js, take a look at the following resources:
+# --- 任意 ---
+# 両方あるときだけ、Claude で FAQ 回答の文面を整える（どちらかがなければ定型文）。サーバー専用
+ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxxxxx
+CLAUDE_MODEL=claude-opus-5-5
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+# 顧客画面の接続先。api（既定）/ mock-api（模擬通信）/ demo（仮データ）
+NEXT_PUBLIC_CHAT_CLIENT=api
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+| 名前 | 使う場所 | 必須 | 説明 |
+| --- | --- | --- | --- |
+| `SUPABASE_URL` | サーバー | ○ | Supabase のプロジェクト URL（https） |
+| `SUPABASE_SECRET_KEY` | サーバー | ○ | Secret key（`sb_secret_...`）。Publishable key を入れるとエラーになります |
+| `NEXT_PUBLIC_SUPABASE_URL` | ブラウザ・サーバー | ○ | `SUPABASE_URL` と同じプロジェクトでないとエラーになります |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | ブラウザ・サーバー | ○ | Publishable key（`sb_publishable_...`）。Secret key を入れるとエラーになります |
+| `ANTHROPIC_API_KEY` | サーバー | | Claude API のキー |
+| `CLAUDE_MODEL` | サーバー | | 使うモデル名 |
+| `NEXT_PUBLIC_CHAT_CLIENT` | ブラウザ（ビルド時に埋め込み） | | `api` / `mock-api` / `demo` |
+| `AI_REPLY_MODE` | サーバー | | テスト専用。`faq_original` にすると Claude を呼ばず、FAQ の原文で返信します。`.env.local` や本番には入れず、テストで起動するサーバーにだけ指定します |
 
-## Deploy on Vercel
+模擬テスト用の環境変数（`E2E_APP_PORT`・`E2E_MOCK_PORT`・`E2E_CHROME_PATH`・`E2E_HEADED`・`OPENSSL`）は、[5.3](#53-再実行の方法) を見てください。
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+### 2.4 起動
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```sh
+npm install
+npm run dev          # http://localhost:3000 （顧客画面 /、担当者画面 /operator）
+```
+
+本番と同じ形で動かすときは `npm run build` のあと `npm run start` を実行します。
+
+---
+
+## 3. FAQ 回答から担当者への引き継ぎまで
+
+顧客がメッセージを送ると、サーバーが次の順に処理します（`src/lib/chat/customer-message.ts`、`src/lib/support/`）。
+
+1. 顧客メッセージを保存します（DB 関数 `chat_insert_customer_message`）。会話が担当者待ち・担当者対応中なら、ここで終わりです（AI は返信しません）。
+2. AI対応中の会話なら、Supabase から FAQ を読み、メッセージを振り分けます（`triage.ts`）。
+3. 返信文を作り、AI の返信を保存します。引き継ぎのときは、同じトランザクションで会話を `waiting_operator` に変えます（DB 関数 `chat_save_ai_reply`）。
+4. 担当者が「対応開始」で `operator_handling` にし、返信して、「対応完了」で `closed` にします。
+
+```
+ai_handling ──(AIが引き継ぎを判断)──▶ waiting_operator ──(対応開始)──▶ operator_handling ──(対応完了)──▶ closed
+```
+
+### 3.1 振り分けのルール
+
+判定はルールで行い、料金のかかる API は使いません。上から順に判定します。
+
+| 判定 | 例 | 返信 | 会話の状態 |
+| --- | --- | --- | --- |
+| 対象外 | 株価・天気など、サポートと関係のない話題 | 対象外であることを伝える定型文（推測では答えない） | AI対応中のまま |
+| 商品の破損 → FAQで案内 | 「届いた商品が壊れていました」 | 破損の FAQ（謝罪、到着後8日以内に連絡、送料当社負担で交換・返金） | AI対応中のまま |
+| 担当者へ引き継ぎ | 担当者・責任者の希望、個別の注文・返品・配送状況、在庫数、漏れ・誤配送・肌トラブル、FAQ で解決できない質問 | 担当者が確認する旨の定型文 | `waiting_operator` |
+| FAQで案内 | 「送料はいくらですか？」 | 該当する FAQ の回答 | AI対応中のまま |
+
+- **破損の例外：** 担当者の希望、到着から8日を超えている、賠償・慰謝料の要求、注文番号の指定、ほかのトラブル（漏れ・誤配送など）が重なる場合は、FAQ ではなく引き継ぎにします。
+- **FAQ の選び方：** メッセージと FAQ の質問文・回答文で重なる語の数で近さを測ります。多くの FAQ に出てくる語（「商品」など）は軽く、少ない FAQ にしか出てこない語（「送料」など）は重く数え、具体的な質問の意図を優先します。
+- **1つのメッセージに複数の質問：** 句読点や「それと」で質問ごとに区切り、それぞれに当たる FAQ をすべて使って、1つの返信で答えます（例：定期購入の解約方法とポイントの有効期限 → 2つの FAQ）。個別対応が必要な質問が1つでも混ざっていれば、メッセージ全体を引き継ぎにします。
+
+### 3.2 返信文の作り方
+
+- `ANTHROPIC_API_KEY` と `CLAUDE_MODEL` が両方あるときは、FAQ 回答の文面だけを Claude で整えます。
+  - Claude に渡すのは、選ばれた FAQ の質問と回答だけです。顧客の入力の原文や注文番号は送りません。
+  - 次のような失敗のときは、選ばれた FAQ の回答原文をそのまま（複数ならすべて）返します。
+    - 通信エラー、空の応答
+    - FAQ にない数字が入った
+    - 複数の FAQ のどれかの案内が抜けた
+- 引き継ぎと対象外の返信は、Claude を呼ばずに定型文で返します。
+- 設定がなければ、FAQ の回答と定型文だけで返信します。
+
+### 3.3 営業時間外の扱い
+
+- 担当者の対応時間は **日本時間 10:00 以上 18:00 未満** です（`src/lib/support/business-hours.ts`）。判定はサーバーで行い、サーバーのタイムゾーン設定には左右されません。
+- 時間外でも、FAQ で答えられる質問には通常どおり自動で回答します。
+- 時間外に引き継ぎになったときは、次の案内を返し、会話は `waiting_operator` として保存します。担当者は次の営業日に一覧から確認できます。
+
+  > お問い合わせありがとうございます。ただいま担当者の対応時間外（対応時間：日本時間 10:00〜18:00）のため、こちらのご用件は翌営業日に担当者が確認します。お手数ですが、担当者からのご連絡をお待ちください。
+
+- 営業時間内の引き継ぎの案内は、従来どおり「担当者にお繋ぎします。少々お待ちください。」です。
+- テストでは、`createAiReply(content, { now })` に時刻を渡して固定できます。
+- 現在は、土日・祝日を区別していません（毎日 10:00〜18:00 として扱います）。
+
+---
+
+## 4. 閲覧権限と Realtime
+
+### 4.1 誰が何を見られるか
+
+顧客か担当者かは、**サーバーがセッションと `operators` テーブルから判定します。** 画面から送られた送信者の種類やユーザーIDは使いません。
+
+| | 顧客（匿名ログイン） | 担当者（メール・パスワードでログイン、`operators` に登録済み） |
+| --- | --- | --- |
+| 会話・メッセージの閲覧 | 自分の会話だけ | すべての会話 |
+| メッセージの送信 | 自分の会話（完了した会話には送れない） | 自分が担当している、担当者対応中の会話だけ |
+| 対応開始・対応完了 | できない | できる（担当者対応中の会話を完了できるのは担当者本人だけ） |
+| 担当者画面・担当者用 API | 使えない（403） | 使える |
+
+- 読み取りは本人のセッションで行い、Supabase の RLS に従います。匿名ユーザーは、誤って `operators` に登録されていても担当者として扱いません。
+- 書き込みは、サーバーの API の中で権限を確かめてから、Secret key（service_role）で DB 関数を呼んで行います。Secret key はブラウザに渡しません。
+- 他人の会話を読もうとしたときと、存在しない会話は、どちらも 404 を返します（会話があるかどうかを知らせません）。
+
+### 4.2 Realtime で更新される内容
+
+| 画面 | 購読するもの | 画面で更新されるもの |
+| --- | --- | --- |
+| 顧客画面 | 表示中の会話の `messages` の INSERT、その会話の `conversations` の UPDATE | 担当者の返信、会話の状態（担当者待ち → 担当者対応中 → 対応完了） |
+| 担当者画面 | `conversations` の INSERT・UPDATE、開いている会話の `messages` の INSERT | 一覧（新しい問い合わせ、担当者待ちへの引き継ぎ、最新メッセージ、件数）、開いている会話の履歴 |
+
+- Realtime にも RLS がかかるので、顧客には自分の会話の変更だけが届きます。
+- 接続が切れて再接続したときは、API で読み直して、切れている間の変更を補います。API の応答と Realtime で同じメッセージが届いても、メッセージ ID で重複を除きます。
+- 会話を切り替えたとき、チャットを閉じたとき、ログアウトしたときは、前の購読を解除します。
+- Realtime は表示の更新だけに使います。送信や状態の変更は、必ず API を通します。
+
+---
+
+## 5. テスト結果
+
+### 5.1 結果の一覧
+
+実際の Supabase での確認は 2026-12-08、そのほかはコミット `67c65ec`（2026-12-09）で行いました。
+
+| 確認 | 結果 | 方法 |
+| --- | --- | --- |
+| 教材の8シナリオ | **9/9 合格** | ローカルの模擬検証（[5.2](#52-教材の8シナリオ)） |
+| 顧客画面の模擬テスト | **26/26 合格** | `npm run test:customer-realtime-mock` |
+| 担当者画面の模擬テスト | **56/56 合格** | `npm run test:operator-mock` |
+| 型チェック | エラーなし | `npx tsc --noEmit` |
+| lint | エラーなし | `npm run lint` |
+| 実際の Supabase での Realtime | **確認済み**（別の顧客に通知が届かないことは Realtime では未確認） | 実際の Supabase につないだ画面で確認（[5.4](#54-実際の-supabase-での-realtime-の確認)） |
+
+### 5.2 教材の8シナリオ
+
+教材の `case4-test-conversations.csv` の8件です。No.7（営業時間外）は、時間外（22:00）と営業時間内（10:00）の2回試したので、合計9回です。
+
+| No | シナリオ | 実行した時刻（日本時間） | 判定 | 会話の状態 | 結果 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | FAQ 自動応答（在庫） | 14:00 | FAQ No.1 で回答 | AI対応中 | 合格 |
+| 2 | FAQ 自動応答（配送） | 14:00 | FAQ No.4 で回答 | AI対応中 | 合格 |
+| 3 | FAQ 自動応答（返品・破損） | 14:00 | FAQ No.9 で回答 | AI対応中 | 合格 |
+| 4 | エスカレーション（複雑） | 14:00 | 引き継ぎ | `waiting_operator` | 合格 |
+| 5 | エスカレーション（クレーム） | 14:00 | 引き継ぎ（責任者の希望） | `waiting_operator` | 合格 |
+| 6 | 該当なし（ハルシネーション検証） | 14:00 | 対象外（推測で答えない） | AI対応中 | 合格 |
+| 7 | 営業時間外 | 22:00 | 引き継ぎ＋時間外の案内 | `waiting_operator` | 合格 |
+| 7 | （比較）営業時間内 | 10:00 | 引き継ぎ＋通常の案内 | `waiting_operator` | 合格 |
+| 8 | 複数質問 | 14:00 | FAQ No.14 と No.17 で回答 | AI対応中 | 合格 |
+
+**検証の方法**
+
+- アプリの実際のサーバー処理（`sendCustomerMessage` → `createAiReply` → `triageMessage`）をそのまま動かしました。
+- Supabase の代わりに、メモリ上の模擬の保存先を使いました。保存の規則は DB 関数 `chat_save_ai_reply` と同じです（引き継ぎで `waiting_operator`、分類は未設定のときだけ入れる）。
+- FAQ は教材の `case4-faq.csv`（`BOTANICA_faq_setup.sql` と同じ18件）を使いました。
+- Claude は呼ばず、設定がないときと同じ定型文の返信で確かめました。
+- 時刻は `createAiReply` の `now` で日本時間に固定しました。
+
+あわせて確かめたこと（すべて合格）は次のとおりです。
+
+| 確認 | 結果 |
+| --- | --- |
+| 破損の例外（期限切れ・注文番号・賠償・漏れなど） | 16件 |
+| 営業時間の境界（9:59・10:00・17:59・18:00・22:00・0:00、22:00の FAQ 質問は自動回答） | 24件 |
+| 複数質問と Claude 経路（偽のクライアントで、渡す FAQ と失敗時の原文を確認） | 22件 |
+| 担当者待ちの表示と、時間外の返信本文の案内 | 12件 |
+| FAQ 18件の質問文が、それぞれ自分の FAQ に当たること | 18件 |
+
+> **注意：** 教材シナリオの検証に使ったスクリプトは、作業用の一時フォルダで実行したもので、このリポジトリには入っていません。
+
+### 5.3 再実行の方法
+
+**顧客画面・担当者画面の模擬テスト**
+
+実際の Supabase や Claude にはつながず、Chrome（なければ Edge）で画面を操作して確かめます。実行した人の環境変数（Supabase のキーや Claude のキー）はアプリに渡しません。
+
+```sh
+npm install
+npm run test:customer-realtime-mock   # 顧客画面（26件）
+npm run test:operator-mock            # 担当者画面（56件）
+npm run build                         # 必ず最後に実行（テストが .next を模擬用のビルドで上書きするため）
+```
+
+- 成功すると最後に `NN/NN passed` と表示され、終了コードは 0 です。
+- 顧客のテストは模擬通信（`NEXT_PUBLIC_CHAT_CLIENT=mock-api`）で、Realtime の反映、重複の除去、再接続後の同期、購読の解除を確かめます。
+- 担当者のテストは模擬 Supabase（Auth・PostgREST・DB 関数・Realtime の WebSocket）を起動し、次を確かめます。
+  - ログイン、対応開始・返信・対応完了
+  - 409 の案内
+  - Realtime の反映と再接続
+  - 未登録ユーザーの拒否、Secret key がブラウザに出ないこと
+- 担当者のテストには `openssl` が必要です（Git for Windows 同梱のものを自動で探します）。
+
+| 環境変数 | 既定値 | 説明 |
+| --- | --- | --- |
+| `E2E_APP_PORT` | `3100` | テストで起動するアプリのポート |
+| `E2E_MOCK_PORT` | `54443` | 模擬 Supabase のポート（担当者のテスト） |
+| `E2E_CHROME_PATH` | なし | Chrome の実行ファイルの場所 |
+| `E2E_HEADED` | なし | `1` でブラウザの画面を表示 |
+| `OPENSSL` | なし | `openssl` の実行ファイルの場所 |
+
+詳しくは [`e2e/customer-realtime-mock/README.md`](e2e/customer-realtime-mock/README.md) と [`e2e/operator-mock/README.md`](e2e/operator-mock/README.md) を見てください。
+
+**教材の8シナリオ**
+
+検証スクリプトがリポジトリにないため、次のどちらかで確かめます。
+
+- **実際の画面で試す：**
+  1. Supabase の準備（[2.2](#22-supabase-の準備)）をしたうえで、Claude を呼ばない設定でアプリを起動します。
+
+     ```sh
+     npm run build
+     AI_REPLY_MODE=faq_original npx next start
+     ```
+
+  2. 顧客画面で8件の文を1件ずつ、新しい相談として送ります。
+  3. 担当者画面で状態（`waiting_operator` など）を確認します。
+
+  No.7 は実際の時刻で判定されるので、営業時間外（日本時間 18:00〜翌 10:00）に送って確かめます。
+- **コードから試す：** `createAiReply(文, { faqs, now })` を呼び、`triage`・`handoff`・`content` を確かめます。`faqs` には教材の FAQ を、`now` には固定した時刻を渡します。
+
+### 5.4 実際の Supabase での Realtime の確認
+
+**確認した日：** 2026年12月8日
+
+**方法：** 実際の Supabase につないだアプリで、顧客画面と担当者画面を別々のブラウザセッションで開きました。どちらの画面でも、更新ボタンや再読み込みは使っていません。
+
+| 確認したこと | 手順 | 結果 |
+| --- | --- | --- |
+| 新しい問い合わせと引き継ぎが、担当者画面に自動で反映される | 顧客画面で「担当者と話したい」と送る | **確認済み**：担当者の一覧に、新しい会話が「担当者待ち」で表示された |
+| 担当者の対応開始・返信・対応完了が、顧客画面に自動で反映される | 担当者画面で対応開始し、返信し、対応完了を押す | **確認済み**：3つとも顧客画面に反映された |
+| 顧客の追加メッセージが、担当者画面の会話履歴に自動で出る | 顧客画面で続けて送る | **確認済み**：担当者側の会話履歴に表示された |
+| 別の顧客に、他人の会話の通知が届かない | 2つのブラウザ（別の顧客）で試す | **Realtime では未確認** |
+
+- このとき検証した担当者画面の Realtime の実装は、その後コミット `a97d821` に入れました。
+- 他人の会話を履歴 API（`GET /api/conversations/{id}/messages`）で読もうとすると 404 になることは、別に確認済みです。Realtime の通知が届かないことは、RLS の設計（[4.2](#42-realtime-で更新される内容)）によるもので、実際の通知では確かめていません。
+
+---
+
+## 6. 公開の進捗
+
+| 項目 | 状況 |
+| --- | --- |
+| ローカルでの実接続テスト | **確認済み**（実際の Supabase につないだローカルのアプリで確認。[5.4](#54-実際の-supabase-での-realtime-の確認)） |
+| Vercel への公開 | **未実施** |
+| Shopify への埋め込み | **未実施** |
+
+Vercel に公開するときは、[2.3](#23-環境変数) の環境変数を Vercel のプロジェクト設定に登録します（`AI_REPLY_MODE` は登録しません）。
+
+---
+
+## 7. 既知の制限
+
+- 営業時間は毎日 10:00〜18:00 として扱い、土日・祝日を区別していません。
+- 0:00〜9:59 に引き継いだときも「翌営業日に担当者が確認します」と案内します（実際には同じ日の 10:00 から対応できます）。
+- 複数の FAQ を Claude で整えるとき、案内の抜けは FAQ の回答に含まれる数字で確かめています。数字を含まない FAQ（例：支払い方法）の抜けは検出できません。
+- 顧客が最初の送信と同時に会話を作る機能（`first_message`）には対応していません（会話を作ってからメッセージを送ります）。
+
+## 8. フォルダ構成
+
+| 場所 | 内容 |
+| --- | --- |
+| `src/app/page.tsx` | 顧客画面 `/` |
+| `src/components/chat-widget/` | 顧客チャット（API 接続、Realtime、模擬通信） |
+| `src/app/operator/` | 担当者画面 `/operator`（ログイン、一覧、会話、Realtime） |
+| `src/app/api/` | API（会話の作成、メッセージの取得・送信、担当者の一覧・対応開始・対応完了） |
+| `src/lib/support/` | FAQ の取得、振り分け、営業時間、返信文（定型文・Claude） |
+| `src/lib/chat/` | 保存と権限の確認（DB 関数の呼び出し） |
+| `supabase/` | 追加で実行する SQL（DB 関数、閲覧ポリシー） |
+| `e2e/` | 顧客画面・担当者画面の模擬テスト |
+| `docs/chat-api.md` | API 仕様 |
