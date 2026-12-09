@@ -4,7 +4,9 @@
  * - Claude を呼ぶのは、判定が「FAQ回答（faq_answer）」のときだけ。
  *   引き継ぎ・対象外は既存の定型文（TemplateReplyGenerator）を返し、Claude は呼ばない。
  * - Claude に渡すのは、選ばれたFAQの質問と回答だけ。顧客の入力原文・注文番号などは送らない。
- * - 失敗したとき（通信エラー、拒否、途中で切れた、空、FAQにない数字が入った など）は、FAQの回答原文を返す。
+ * - 1つのメッセージに複数の質問があれば、選ばれたFAQ（triage.faqs）だけをすべて渡し、1つの返信にまとめてもらう。
+ * - 失敗したとき（通信エラー、拒否、途中で切れた、空、FAQにない数字が入った、
+ *   複数のFAQのどれかの案内が抜けた など）は、選ばれたFAQの回答原文をすべて返す。
  *
  * 環境変数（.env.local など。NEXT_PUBLIC_ を付けないこと）
  * - ANTHROPIC_API_KEY: Claude API のキー
@@ -16,6 +18,7 @@ import type { FaqEntry } from "./faq";
 import {
   FaqOriginalReplyGenerator,
   TemplateReplyGenerator,
+  faqOriginalAnswers,
   type ReplyGenerator,
   type ReplyGeneratorInput,
 } from "./reply-generator";
@@ -28,6 +31,7 @@ const SYSTEM_PROMPT = `あなたは、スキンケアブランド「ボタニカ
 - FAQにある条件（期限、金額、対象、例外など）は省かず、意味を変えずにすべて残してください。
 - 在庫数や個別の配送状況など、FAQから分からないことには触れないでください。
 - 挨拶や締めの一文は短くしてかまいませんが、案内の内容は増やさないでください。
+- <faq> が複数あるときは、お客様が1つのメッセージで複数の質問をしています。どのFAQの案内も省かずに、1つの返信にまとめてください。
 - 出力は、お客様に送る本文だけにしてください。見出し、箇条書きの記号、注記、前置きは付けないでください。`;
 
 export interface ClaudeReplyGeneratorOptions {
@@ -53,18 +57,18 @@ export class ClaudeReplyGenerator implements ReplyGenerator {
     // 引き継ぎ・対象外は定型文。Claude は呼ばない
     if (input.triage.kind !== "faq_answer") return this.template.generate(input);
 
-    const faq = input.triage.faq;
+    const faqs = input.triage.faqs;
     try {
-      const text = await this.rewrite(faq);
+      const text = await this.rewrite(faqs);
       if (text !== null) return text;
     } catch (error) {
       logFailure(error);
     }
-    return faq.answer; // 失敗時はFAQの原文
+    return faqOriginalAnswers(faqs); // 失敗時は選ばれたFAQの原文（複数ならすべて）
   }
 
-  /** FAQの質問と回答だけを渡して整える。使えない応答なら null */
-  private async rewrite(faq: FaqEntry): Promise<string | null> {
+  /** 選ばれたFAQの質問と回答だけを渡して整える。使えない応答なら null */
+  private async rewrite(faqs: readonly FaqEntry[]): Promise<string | null> {
     const response = await this.client.messages.create(
       {
         model: this.model,
@@ -74,7 +78,7 @@ export class ClaudeReplyGenerator implements ReplyGenerator {
         messages: [
           {
             role: "user",
-            content: `<faq_question>${faq.question}</faq_question>\n<faq_answer>${faq.answer}</faq_answer>`,
+            content: faqPrompt(faqs),
           },
         ],
       },
@@ -93,21 +97,48 @@ export class ClaudeReplyGenerator implements ReplyGenerator {
       console.warn("ClaudeReplyGenerator: 応答が空のためFAQ原文を使います");
       return null;
     }
-    if (!keepsToFaqFacts(text, faq.answer)) {
+    if (!keepsToFaqFacts(text, faqOriginalAnswers(faqs))) {
       console.warn("ClaudeReplyGenerator: FAQにない数字が含まれたためFAQ原文を使います");
+      return null;
+    }
+    if (faqs.length > 1 && !coversEachFaq(text, faqs)) {
+      console.warn("ClaudeReplyGenerator: 複数のFAQのうち案内が抜けたものがあるためFAQ原文を使います");
       return null;
     }
     return text;
   }
 }
 
+/** Claude に渡すFAQ。1件なら従来どおりの形、複数なら1件ずつ <faq> で囲む */
+function faqPrompt(faqs: readonly FaqEntry[]): string {
+  const one = (faq: FaqEntry) =>
+    `<faq_question>${faq.question}</faq_question>\n<faq_answer>${faq.answer}</faq_answer>`;
+  if (faqs.length === 1) return one(faqs[0]);
+  return faqs.map((faq) => `<faq>\n${one(faq)}\n</faq>`).join("\n");
+}
+
+/** 文中の数字（全角・桁区切りをそろえる） */
+function numbersIn(s: string): Set<string> {
+  return new Set(s.normalize("NFKC").replace(/(\d),(?=\d{3})/g, "$1").match(/\d+(?:\.\d+)?/g) ?? []);
+}
+
 /** 応答に出てくる数字が、すべてFAQの回答にあるか（FAQにない金額・日数などを足していないかの最低限の確認） */
 export function keepsToFaqFacts(reply: string, faqAnswer: string): boolean {
-  const numbers = (s: string) =>
-    new Set((s.normalize("NFKC").replace(/(\d),(?=\d{3})/g, "$1").match(/\d+(?:\.\d+)?/g) ?? []));
-  const allowed = numbers(faqAnswer);
-  for (const n of numbers(reply)) if (!allowed.has(n)) return false;
+  const allowed = numbersIn(faqAnswer);
+  for (const n of numbersIn(reply)) if (!allowed.has(n)) return false;
   return true;
+}
+
+/**
+ * 複数のFAQで答えるとき、どのFAQの案内も抜けていないかの最低限の確認。
+ * 回答に数字があるFAQは、その数字が応答に1つ以上出てくること（数字のないFAQは確かめられない）。
+ */
+export function coversEachFaq(reply: string, faqs: readonly FaqEntry[]): boolean {
+  const replyNumbers = numbersIn(reply);
+  return faqs.every((faq) => {
+    const own = numbersIn(faq.answer);
+    return own.size === 0 || [...own].some((n) => replyNumbers.has(n));
+  });
 }
 
 /** 失敗の種類だけを記録する（FAQ本文やキーはログに出さない） */
