@@ -106,7 +106,15 @@ async function scenario() {
     await dialog.getByRole("button", { name: "送信" }).click();
     await bubbles("担当者にお繋ぎします").first().waitFor({ timeout: 10000 });
     await settle();
-    check("状態「担当者をお待ちください」を表示", (await statusBar.textContent()).includes("担当者をお待ちください"));
+    {
+      const text = await statusBar.textContent();
+      check("状態の見出し「担当者の確認待ち」を表示", text.includes("担当者の確認待ち"), text);
+      check(
+        "状態の説明「お問い合わせを受け付けました。担当者が順次確認します。」を表示",
+        text.includes("お問い合わせを受け付けました。担当者が順次確認します。"),
+        text,
+      );
+    }
     check(
       "応答とRealtimeの両方で届いた顧客・AIのメッセージを1件ずつ表示（重複なし）",
       (await bubbles("担当者と話したい").count()) === 1 && (await bubbles("担当者にお繋ぎします").count()) === 1,
