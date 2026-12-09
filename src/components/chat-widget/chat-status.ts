@@ -11,8 +11,9 @@ export const STATUS_DISPLAY: Record<
     tone: "ai",
   },
   waiting_operator: {
-    label: "担当者をお待ちください",
-    description: "担当者におつなぎしています。このままお待ちください",
+    label: "担当者の確認待ち",
+    // 営業時間内・時間外のどちらでも使う共通の表示（時間外の案内はAIの返信本文で行う）
+    description: "お問い合わせを受け付けました。担当者が順次確認します。",
     tone: "waiting",
   },
   operator_handling: {

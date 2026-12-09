@@ -1,10 +1,13 @@
 // 担当者画面の操作の流れを、ブラウザ（Chrome）で確かめる。
-// ログイン → 一覧 → 対応開始 → 返信 → 対応完了、別の担当者が先に開始したときの 409、ログアウト、未登録ユーザー。
+// ログイン → 一覧 → 対応開始 → 返信 → 対応完了、別の担当者が先に開始したときの 409、
+// Realtime（新着・引き継ぎ・履歴の更新・重複なし・再接続・「最新の状態に更新」・購読の解除）、ログアウト、未登録ユーザー。
 import { chromium } from "playwright-core";
 import { conversationId, MOCK_USERS } from "./mock-supabase.mjs";
 
 const C1 = conversationId(1);
 const C3 = conversationId(3);
+const C7 = conversationId(7);
+const C8 = conversationId(8);
 
 /** Chrome を起動する。E2E_CHROME_PATH があればそのパス、なければインストール済みの Chrome、次に Edge */
 async function launchBrowser() {
@@ -35,6 +38,11 @@ export async function runScenario({ appUrl, mock }) {
   const consoleErrors = [];
   page.on("console", (m) => m.type() === "error" && consoleErrors.push(m.text()));
   const apiCalls = [];
+  /** 400番台以上で返ったリクエスト（想定外のエラーの原因を表示するため） */
+  const failedRequests = [];
+  page.on("response", (r) => {
+    if (r.status() >= 400) failedRequests.push(`${r.request().method()} ${new URL(r.url()).pathname} → ${r.status()}`);
+  });
   page.on("response", (r) => {
     const u = new URL(r.url());
     if (u.pathname.startsWith("/api/")) apiCalls.push(`${r.request().method()} ${u.pathname} → ${r.status()}`);
@@ -44,6 +52,24 @@ export async function runScenario({ appUrl, mock }) {
 
   const list = page.getByRole("region", { name: "問い合わせ一覧" });
   const detail = page.getByRole("region", { name: "会話" });
+  const history = detail.getByRole("list", { name: "会話履歴" });
+  const itemOf = (suffix) => list.locator("li").filter({ hasText: `顧客 …${suffix}` });
+  const inHistory = (text) => history.locator("li").filter({ hasText: text });
+  const realtimeState = page.getByTestId("realtime-state");
+  const rtChannels = () => mock.realtimeInfo().channels;
+  const listChannels = () => rtChannels().filter((c) => c.bindings.some((b) => b.startsWith("conversations:")));
+  /** 開いている会話の購読（messages の INSERT）の filter */
+  const messageFilters = () =>
+    rtChannels().flatMap((c) => c.bindings.filter((b) => b.startsWith("messages:")).map((b) => b.split(":").slice(2).join(":")));
+  /** 条件が満たされるまで待つ（模擬 Supabase 側の状態の確認用） */
+  async function until(pred, timeout = 10000) {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      if (pred()) return true;
+      await page.waitForTimeout(100);
+    }
+    return pred();
+  }
   async function login(user) {
     await page.getByLabel("メールアドレス").fill(user.email);
     await page.getByLabel("パスワード").fill(user.password);
@@ -127,8 +153,110 @@ export async function runScenario({ appUrl, mock }) {
     );
     check("対応開始APIが 409 を返していた", apiCalls.some((c) => c.includes(`/${C3}/start`) && c.endsWith("409")));
 
+    // R. Realtime（模擬 Supabase の WebSocket から postgres_changes を受け取る）
+    await realtimeState.filter({ hasText: "自動更新：オン" }).waitFor({ timeout: 15000 });
+    const rt = mock.realtimeInfo();
+    check(
+      "Realtime は Publishable key と担当者Aのセッションで購読",
+      rt.log.some((l) => l.apikey === "publishable") &&
+        !rt.log.some((l) => l.apikey === "secret") &&
+        rt.channels.length > 0 &&
+        rt.channels.every((c) => c.userId === MOCK_USERS.operatorA.id),
+      JSON.stringify(rt.channels.map((c) => c.userId)),
+    );
+    check(
+      "購読は一覧（会話の追加・変更）と、開いている会話（会話3）のメッセージだけ",
+      listChannels().length === 1 &&
+        listChannels()[0].bindings.join(",") === "conversations:INSERT:,conversations:UPDATE:" &&
+        messageFilters().join(",") === `conversation_id=eq.${C3}`,
+      JSON.stringify(rtChannels().map((c) => c.bindings)),
+    );
+
+    // R1. 新しい会話
+    mock.customerStartsConversation(7, "観葉植物の植え替え時期を知りたいです。");
+    await itemOf("000007").waitFor({ timeout: 10000 });
+    check("新しい会話が再読み込みなしで一覧に追加される", true);
+    await itemOf("000007").filter({ hasText: "植え替え時期" }).waitFor({ timeout: 10000 });
+    check("新しい会話の最新メッセージ（顧客の質問）も一覧に表示", true);
+
+    // R2. 担当者待ちへの引き継ぎ
+    mock.aiHandsOff(C7);
+    await itemOf("000007").getByText("担当者待ち").waitFor({ timeout: 10000 });
+    check("「担当者待ち」への変更が一覧に自動で反映される", true);
+    const waitingFilter = await page.getByRole("group", { name: "状態で絞り込み" }).getByRole("button", { name: /担当者待ち/ }).textContent();
+    check("担当者待ちの件数も更新（1件）", waitingFilter.includes("1"), waitingFilter);
+    await itemOf("000007").filter({ hasText: "担当者にお繋ぎします" }).waitFor({ timeout: 10000 });
+    check("引き継ぎの案内（AI）が一覧の最新メッセージに表示", true);
+
+    // R3. 開いている会話の履歴の更新
+    await itemOf("000007").click();
+    await inHistory("植え替え時期").waitFor({ timeout: 10000 });
+    check(
+      "会話を切り替えると、前の会話（会話3）の購読を解除し、会話7だけを購読",
+      await until(() => messageFilters().join(",") === `conversation_id=eq.${C7}`),
+      JSON.stringify(messageFilters()),
+    );
+    await detail.getByRole("button", { name: "対応開始" }).click();
+    await page.getByText("対応を開始しました").waitFor({ timeout: 15000 });
+    await detail.getByLabel("返信").fill("下書き：植え替えの時期について");
+    mock.customerSends(C7, "鉢のサイズも相談したいです。");
+    await inHistory("鉢のサイズも相談したいです").waitFor({ timeout: 10000 });
+    check("開いている会話に顧客のメッセージが自動で追加される", true);
+    check("履歴が更新されても入力中の返信が残る", (await detail.getByLabel("返信").inputValue()) === "下書き：植え替えの時期について");
+    check("一覧の最新メッセージも自動で更新", (await itemOf("000007").textContent()).includes("鉢のサイズ"));
+
+    // R4. APIの応答と Realtime の両方で届く返信
+    await detail.getByLabel("返信").fill("担当の者です。植え替えは春がおすすめです。");
+    await detail.getByRole("button", { name: "送信" }).click();
+    await page.getByText("返信を送信しました").waitFor({ timeout: 15000 });
+    await page.waitForTimeout(800);
+    check("APIの応答とRealtimeで同じ返信が届いても1件だけ表示", (await inHistory("植え替えは春がおすすめ").count()) === 1);
+
+    // R5. 再接続：切れている間の変更を、つながったときの読み直しで補う
+    await detail.getByLabel("返信").fill("入力途中の返信です");
+    mock.pauseRealtime();
+    await page.getByText("リアルタイム更新が切れました").waitFor({ timeout: 15000 });
+    check("接続が切れたことを表示", (await realtimeState.textContent()).includes("再接続中"));
+    mock.customerSends(C7, "切断中に送った質問です。");
+    mock.customerStartsConversation(8, "切断中に始まった相談です。");
+    mock.aiHandsOff(C8);
+    await page.waitForTimeout(800);
+    check(
+      "切れている間の変更はまだ届かない",
+      (await inHistory("切断中に送った質問").count()) === 0 && (await itemOf("000008").count()) === 0,
+    );
+    mock.resumeRealtime();
+    await realtimeState.filter({ hasText: "自動更新：オン" }).waitFor({ timeout: 30000 });
+    await inHistory("切断中に送った質問").waitFor({ timeout: 10000 });
+    check("再接続後に開いている会話を読み直し、切れている間のメッセージを表示", true);
+    await itemOf("000008").waitFor({ timeout: 10000 });
+    check("再接続後に一覧を読み直し、切れている間の新しい会話（担当者待ち）を表示", (await itemOf("000008").textContent()).includes("担当者待ち"));
+    check("再接続後も入力中の返信が残る", (await detail.getByLabel("返信").inputValue()) === "入力途中の返信です");
+    check(
+      "読み直し後もメッセージが重複しない",
+      (await inHistory("鉢のサイズも相談したいです").count()) === 1 &&
+        (await inHistory("植え替えは春がおすすめ").count()) === 1 &&
+        (await inHistory("切断中に送った質問").count()) === 1,
+    );
+    check("再接続後は切断の表示が消える", (await page.getByText("リアルタイム更新が切れました").count()) === 0);
+    check(
+      "再接続後の購読も一覧と会話7の2件だけ",
+      rtChannels().length === 2 && listChannels().length === 1 && messageFilters().join(",") === `conversation_id=eq.${C7}`,
+      JSON.stringify(rtChannels().map((c) => c.bindings)),
+    );
+
+    // R6. 「最新の状態に更新」ボタン（Realtime で通知されなかった変更を読み直す）
+    mock.customerSends(C7, "通知が届かなかった質問です。", { silent: true });
+    await page.waitForTimeout(500);
+    check("通知されない変更は自動では表示されない", (await inHistory("通知が届かなかった質問").count()) === 0);
+    await page.getByRole("button", { name: "最新の状態に更新" }).click();
+    await inHistory("通知が届かなかった質問").waitFor({ timeout: 10000 });
+    check("「最新の状態に更新」で会話を読み直せる", true);
+    check("更新後も入力中の返信が残る", (await detail.getByLabel("返信").inputValue()) === "入力途中の返信です");
+
     // 9. ログアウト
     await logout();
+    check("ログアウトで Realtime の購読を解除", await until(() => mock.realtimeInfo().channels.length === 0));
     check("ログアウトで Cookie のセッションが消える", !(await hasSessionCookie()));
     const res401 = await page.request.get(`${appUrl}/api/operator/conversations`);
     check("ログアウト後の一覧APIは 401", res401.status() === 401, String(res401.status()));
@@ -147,6 +275,19 @@ export async function runScenario({ appUrl, mock }) {
     await list.getByText("顧客 …000003").click();
     await detail.getByText("担当：あなた").waitFor({ timeout: 15000 });
     check("担当者Bで再ログインすると、Bの担当状況で表示", await detail.getByLabel("返信").isEnabled());
+    await realtimeState.filter({ hasText: "自動更新：オン" }).waitFor({ timeout: 15000 });
+    check(
+      "担当者Bは自分のセッションで購読し直す（Aの購読は残らない）",
+      (await until(() => rtChannels().length === 2)) && rtChannels().every((c) => c.userId === MOCK_USERS.operatorB.id),
+    );
+    // 画面を離れる → 購読が残らない
+    await page.goto("about:blank");
+    check("担当者画面を離れると購読が残らない", await until(() => mock.realtimeInfo().channels.length === 0));
+    await page.goto(`${appUrl}/operator`);
+    await page.getByText(`ログイン中：${MOCK_USERS.operatorB.email}`).waitFor({ timeout: 15000 });
+    // 開き直すと未完了の先頭の会話を自動で開く。その読み込みの途中でログアウトしないよう、通信が落ち着くのを待つ
+    await realtimeState.filter({ hasText: "自動更新：オン" }).waitFor({ timeout: 15000 });
+    await page.waitForLoadState("networkidle");
     await logout();
 
     // 12. 模擬 Supabase 側の記録
@@ -171,11 +312,18 @@ export async function runScenario({ appUrl, mock }) {
     await browser.close();
   }
 
-  // パスワード違い（400）と、401・403・409 を確かめた操作で出る読み込みエラーは想定どおり
+  // パスワード違い（400）と、401・403・409 を確かめた操作で出る読み込みエラーは想定どおり。
+  // Realtime の接続を切っている間（R5）に、再接続を断られて出る WebSocket のエラーも想定どおり
   const unexpected = consoleErrors.filter(
-    (t) => !/Failed to load resource: the server responded with a status of (400|401|403|409)/.test(t),
+    (t) =>
+      !/Failed to load resource: the server responded with a status of (400|401|403|409)/.test(t) &&
+      !/WebSocket connection to 'wss:\/\/localhost:\d+\/realtime\/v1\/websocket\?.*' failed/.test(t),
   );
-  check("ブラウザのコンソールに想定外のエラーがない", unexpected.length === 0, unexpected.join(" / "));
+  check(
+    "ブラウザのコンソールに想定外のエラーがない",
+    unexpected.length === 0,
+    [...unexpected, ...(unexpected.length ? [`失敗したリクエスト: ${failedRequests.join(", ")}`] : [])].join(" / "),
+  );
 
   const failed = results.filter((ok) => !ok).length;
   return { passed: results.length - failed, failed };

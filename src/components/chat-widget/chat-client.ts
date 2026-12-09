@@ -1,7 +1,8 @@
 /**
  * 顧客チャット画面が使うAPIの窓口（docs/chat-api.md）。
  * 実装は2つ:
- * - api-chat-client.ts: fetch で /api/conversations を呼ぶ（本番。模擬通信もこれに偽の fetch を渡して使う）
+ * - api-chat-client.ts: fetch で /api/conversations を呼び、Realtime で変更を受け取る
+ *   （本番。模擬通信もこれに偽の fetch と模擬の Realtime を渡して使う）
  * - mock-chat-client.ts: 画面だけを確かめる仮データ（担当者の仮の返信や自動の状態切り替えを含む）
  */
 import type {
@@ -9,15 +10,34 @@ import type {
   Conversation,
   CreateConversationRequest,
   CreateConversationResponse,
+  ListMessagesResponse,
   Message,
   SendMessageRequest,
   SendMessageResponse,
 } from "@/lib/chat-types";
 
-/** Realtime で届く想定の変更 */
+/** Realtime で届く変更（messages の INSERT と conversations の UPDATE） */
 export type ChatEvent =
   | { type: "message"; message: Message }
   | { type: "conversation"; conversation: Conversation };
+
+/** 購読の通知先 */
+export interface ChatSubscriptionHandlers {
+  onEvent(event: ChatEvent): void;
+  /**
+   * 購読が有効になった。初回と、切れたあとに再接続できたときのたびに呼ぶ。
+   * 画面はここで履歴を読み直し、切れている間に届いたメッセージを取りこぼさないようにする
+   */
+  onConnected(): void;
+  /** 接続が切れた（自動で再接続を試みる） */
+  onDisconnected(): void;
+}
+
+/** 表示中の会話だけを購読する仕組み（Supabase Realtime、または模擬） */
+export interface ChatRealtimeSource {
+  /** 戻り値の関数で購読をやめる */
+  subscribe(conversationId: string, handlers: ChatSubscriptionHandlers): () => void;
+}
 
 export interface CustomerChatClient {
   /** POST /api/conversations。本文は空か {}（初回版は first_message に未対応） */
@@ -29,13 +49,12 @@ export interface CustomerChatClient {
     conversationId: string,
     req: SendMessageRequest,
   ): Promise<SendMessageResponse>;
-  /**
-   * Realtime の購読。戻り値の関数で購読をやめる。
-   * API接続では次の工程（Supabase Realtime）で実装するので、今はない。
-   */
+  /** GET /api/conversations/{id}/messages。購読の開始時と再接続時に、履歴を読み直すために使う */
+  listMessages?(conversationId: string): Promise<ListMessagesResponse>;
+  /** Realtime の購読。表示中の会話IDだけを購読し、戻り値の関数でやめる */
   subscribe?(
     conversationId: string,
-    onEvent: (event: ChatEvent) => void,
+    handlers: ChatSubscriptionHandlers,
   ): () => void;
 }
 

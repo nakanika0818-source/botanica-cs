@@ -5,10 +5,13 @@
  * 呼び出し側（次の工程）でやること:
  * - content を messages に sender_type "ai"、sender_id null で保存する
  * - handoff が true なら、conversations.status を waiting_operator に変える
+ *   （担当者の対応時間外でも同じ。返信文だけが「翌営業日に担当者が確認します」の案内になる）
  * - category を conversations.category に入れる（null なら変えない）
- * - FaqUnavailableError が投げられたら、AIの返信を保存せず 500 internal_error を返す
+ * - FaqUnavailableError などで返信を作れなかったら、AIの返信を保存せず 503 ai_reply_failed を返す
+ *   （顧客メッセージは保存済み。会話は ai_handling のまま。画面は自動で送り直さない。docs/chat-api.md 3.4・4.1）
  */
 import "server-only";
+import { isWithinOperatorHours } from "./business-hours";
 import { FaqUnavailableError, type FaqEntry } from "./faq";
 import { fetchFaqs } from "./faq-source";
 import { createReplyGenerator } from "./claude-reply-generator";
@@ -31,13 +34,15 @@ export interface AiReplyOptions {
   faqs?: FaqEntry[];
   /** 返信文の作り方。省略すると環境変数で決める（Claude の設定がなければ定型文） */
   generator?: ReplyGenerator;
+  /** 現在時刻（担当者の対応時間の判定に使う）。省略するとサーバーの現在時刻。テストで時刻を固定するときに渡す */
+  now?: Date;
 }
 
 let defaultGenerator: ReplyGenerator | null = null;
 
 export async function createAiReply(
   customerMessage: string,
-  { faqs, generator = (defaultGenerator ??= createReplyGenerator()) }: AiReplyOptions = {},
+  { faqs, generator = (defaultGenerator ??= createReplyGenerator()), now = new Date() }: AiReplyOptions = {},
 ): Promise<AiReplyResult> {
   // FAQが取れない・空のときは、判定も返信もせずにエラーにする（推測で答えない）
   const faqList = faqs ?? (await fetchFaqs());
@@ -45,7 +50,9 @@ export async function createAiReply(
 
   const message = customerMessage.trim();
   const triage = triageMessage(message, faqList);
-  const content = (await generator.generate({ customerMessage: message, triage })).trim();
+  // 対応時間外でも判定（FAQ回答 / 引き継ぎ / 対象外）は変えない。引き継ぎの案内だけを時間外用にする
+  const afterHours = !isWithinOperatorHours(now);
+  const content = (await generator.generate({ customerMessage: message, triage, afterHours })).trim();
   if (content === "") throw new Error("AIの返信が空です");
 
   return { content, handoff: triage.kind === "handoff", category: categoryOf(triage, message), triage };

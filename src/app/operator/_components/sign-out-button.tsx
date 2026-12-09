@@ -4,8 +4,15 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { getBrowserSupabase } from "@/lib/supabase/browser";
 
-/** ログアウトして、ログイン画面に移る */
-export function SignOutButton() {
+/**
+ * ログアウトして、ログイン画面に移る。
+ * onBeforeSignOut: セッションを消す前に行うこと（担当者コンソールでは Realtime の購読の解除）
+ * onSignOutFailed: ログアウトできなかったとき（担当者コンソールでは購読し直す）
+ */
+export function SignOutButton({
+  onBeforeSignOut,
+  onSignOutFailed,
+}: { onBeforeSignOut?: () => void; onSignOutFailed?: () => void } = {}) {
   const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -13,6 +20,7 @@ export function SignOutButton() {
   async function handleClick() {
     setPending(true);
     setError(null);
+    onBeforeSignOut?.();
     try {
       // Cookie のセッションを消す。サーバー側でもリフレッシュトークンを無効にする
       const { error: signOutError } = await getBrowserSupabase().auth.signOut();
@@ -20,6 +28,7 @@ export function SignOutButton() {
     } catch {
       setPending(false);
       setError("ログアウトできませんでした");
+      onSignOutFailed?.();
       return;
     }
     // 移動した後もこの画面の状態は残るので、次にログインしたときのために表示を戻しておく
