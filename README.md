@@ -392,7 +392,7 @@ FAQの追加や修正をしたいときは、次の4項目を開発担当者に�
 | 適用日 | いつから回答に使うか | 2027年1月1日 |
 
 - 修正のときは、どのFAQを直すのか分かるように、今の質問文も一緒に渡してください。
-- 回答に書いたことだけが、AIの回答の根拠になります。回答にない条件や金額を、AIが補って答えることはありません。
+- FAQを根拠に回答する設計です。登録後は、回答に条件・金額・期限の抜けや追加がないか確認してください。
 
 **登録後の確認**
 
@@ -410,21 +410,36 @@ FAQの追加や修正をしたいときは、次の4項目を開発担当者に�
 
 **FAQの登録・修正**
 
-- FAQは Supabase の `public.faqs`（`faq_number`・`category`・`question`・`answer`）にあり、読み書きできるのは `service_role` だけです。Supabase の SQL Editor で登録します。
-- 適用日になったら登録します（適用日を指定して自動で切り替える仕組みはありません）。
-- アプリは顧客のメッセージを受け取るたびに FAQ を読み直すので、登録した内容はアプリを再起動しなくても次の質問から使われます。
+- FAQは Supabase の `public.faqs`（`faq_number`・`category`・`question`・`answer`）にあります。権限は、教材の `BOTANICA_faq_setup.sql` で次のように設定されています。
 
-```sql
--- 追加・修正（同じ faq_number があれば上書き）。値は FAQ編集者から受け取った内容に置き換える
--- 内容を変えたら、古い内容から作った embedding は消す（教材の BOTANICA_faq_setup.sql と同じ扱い）
-insert into public.faqs (faq_number, category, question, answer)
-values (19, '配送', '<質問>', '<回答>')
-on conflict (faq_number) do update set
-  category = excluded.category,
-  question = excluded.question,
-  answer = excluded.answer,
-  embedding = null;
-```
+  | ロール | `faqs` への権限 | 使う人・場所 |
+  | --- | --- | --- |
+  | `service_role` | **読み取り（`select`）だけ** | アプリのサーバー。`SUPABASE_SECRET_KEY` で FAQ を読みます。追加・修正・削除はできません |
+  | `anon`・`authenticated` | なし | ブラウザ（顧客画面・担当者画面）。FAQ を直接読むことも書くこともできません |
+  | `postgres`（テーブルの所有者） | すべて | Supabase の SQL Editor。開発担当者が FAQ を登録・修正するときに使います |
+
+  - `faqs` は RLS が有効で、ポリシーはありません。アプリからの読み取りは、RLS の対象外となる `service_role` で行います。
+  - アプリには FAQ を書き込む機能がありません。登録・修正は、開発担当者が Supabase のダッシュボードの **SQL Editor** で、下の SQL を実行して行います。
+  - FAQ を編集するために、`service_role` や `authenticated` に書き込みの権限を付けないでください。
+
+**登録・修正の手順（開発担当者）**
+
+1. FAQ編集者から「カテゴリ・質問・回答・適用日」（[7.3](#73-faq編集者向けfaqを追加修正する)）を受け取ります。修正のときは、今の `faq_number` を確かめます（`select faq_number, category, question from public.faqs order by faq_number;`）。
+2. 適用日になったら、Supabase のダッシュボードで案件4のプロジェクトを開き、SQL Editor で次の SQL を実行します（適用日を指定して自動で切り替える仕組みはないので、適用日に実行します）。値は受け取った内容に置き換え、新しい FAQ には、まだ使われていない `faq_number` を付けます。
+
+   ```sql
+   -- 追加・修正（同じ faq_number があれば上書き）。値は FAQ編集者から受け取った内容に置き換える
+   -- 内容を変えたら、古い内容から作った embedding は消す（教材の BOTANICA_faq_setup.sql と同じ扱い）
+   insert into public.faqs (faq_number, category, question, answer)
+   values (19, '配送', '<質問>', '<回答>')
+   on conflict (faq_number) do update set
+     category = excluded.category,
+     question = excluded.question,
+     answer = excluded.answer,
+     embedding = null;
+   ```
+
+3. 実行後に `select` で登録内容を確かめ、FAQ編集者に登録したことを伝えます。アプリは顧客のメッセージを受け取るたびに FAQ を読み直すので、アプリを再起動しなくても次の質問から使われます。
 
 FAQを変えるときの注意：
 
