@@ -7,7 +7,8 @@
  * - handoff が true なら、conversations.status を waiting_operator に変える
  *   （担当者の対応時間外でも同じ。返信文だけが「翌営業日に担当者が確認します」の案内になる）
  * - category を conversations.category に入れる（null なら変えない）
- * - FaqUnavailableError が投げられたら、AIの返信を保存せず 500 internal_error を返す
+ * - FaqUnavailableError などで返信を作れなかったら、AIの返信を保存せず 503 ai_reply_failed を返す
+ *   （顧客メッセージは保存済み。会話は ai_handling のまま。画面は自動で送り直さない。docs/chat-api.md 3.4・4.1）
  */
 import "server-only";
 import { isWithinOperatorHours } from "./business-hours";
