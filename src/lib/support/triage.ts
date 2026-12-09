@@ -112,20 +112,85 @@ function tokenize(text: string): Tokens {
   return { bigrams, katakana: norm.match(KATAKANA_WORD) ?? [] };
 }
 
-/** 重なる語の数。カタカナ語は、一方がもう一方を含めば同じ語とみなす（ローション ⊂ ボタニカローション） */
-function countShared(a: Tokens, b: Tokens): number {
+/** カタカナ語は、一方がもう一方を含めば同じ語とみなす（ローション ⊂ ボタニカローション） */
+function hasKatakana(t: Tokens, w: string): boolean {
+  return t.katakana.some((v) => v.includes(w) || w.includes(v));
+}
+
+/** 重なる語の重みの合計（weight を省くと、重なる語の数） */
+function countShared(a: Tokens, b: Tokens, weight: (token: string) => number = () => 1): number {
   let n = 0;
-  for (const g of a.bigrams) if (b.bigrams.has(g)) n++;
-  for (const w of a.katakana) {
-    if (b.katakana.some((v) => v.includes(w) || w.includes(v))) n++;
-  }
+  for (const g of a.bigrams) if (b.bigrams.has(g)) n += weight(g);
+  for (const w of a.katakana) if (hasKatakana(b, w)) n += weight(w);
   return n;
 }
 
-/** メッセージとFAQの近さ（質問文の一致を回答文の一致の2倍に数える） */
-function scoreFaq(msg: Tokens, faq: FaqEntry): { score: number; questionHits: number } {
-  const questionHits = countShared(msg, tokenize(faq.question));
-  return { score: questionHits * 2 + countShared(msg, tokenize(faq.answer)), questionHits };
+/** FAQ1件分の語（質問文と回答文） */
+interface FaqTokens {
+  faq: FaqEntry;
+  question: Tokens;
+  answer: Tokens;
+  all: Tokens;
+}
+
+function tokenizeFaqs(faqs: FaqEntry[]): FaqTokens[] {
+  return faqs.map((faq) => ({
+    faq,
+    question: tokenize(faq.question),
+    answer: tokenize(faq.answer),
+    all: tokenize(`${faq.question}\n${faq.answer}`),
+  }));
+}
+
+/**
+ * 語の重み。多くのFAQに出てくる語（「商品」など）ほど軽く、少ないFAQにしか出てこない語（「送料」など）ほど重い。
+ * 質問の具体的な意図を表す語を、どこにでも出てくる語より優先するため（log(1 + FAQ数 / その語を含むFAQ数)）。
+ */
+function tokenWeights(index: FaqTokens[]): (token: string) => number {
+  const cache = new Map<string, number>();
+  return (token) => {
+    let w = cache.get(token);
+    if (w === undefined) {
+      const isKatakana = /^[\p{Script=Katakana}ー]+$/u.test(token);
+      const df = index.filter((f) => (isKatakana ? hasKatakana(f.all, token) : f.all.bigrams.has(token))).length;
+      w = Math.log(1 + index.length / Math.max(df, 1));
+      cache.set(token, w);
+    }
+    return w;
+  };
+}
+
+interface FaqScore {
+  /** 重なる語の数による近さ（質問文の一致を回答文の一致の2倍に数える）。一致の強さの下限の判定に使う */
+  score: number;
+  /** 語の重みを付けた近さ（数え方は score と同じ）。FAQの順位を決めるのに使う */
+  weighted: number;
+  questionHits: number;
+}
+
+/** メッセージとFAQの近さ */
+function scoreFaq(msg: Tokens, f: FaqTokens, weight: (token: string) => number): FaqScore {
+  const questionHits = countShared(msg, f.question);
+  return {
+    score: questionHits * 2 + countShared(msg, f.answer),
+    weighted: countShared(msg, f.question, weight) * 2 + countShared(msg, f.answer, weight),
+    questionHits,
+  };
+}
+
+/** 重み付きの近さの比較（小数の誤差は同点とみなす） */
+const EPSILON = 1e-9;
+function compareScores(a: FaqScore, b: FaqScore): number {
+  if (Math.abs(a.weighted - b.weighted) > EPSILON) return b.weighted - a.weighted;
+  return b.questionHits - a.questionHits;
+}
+
+/** 質問文と1つ以上の語が重なるFAQを、近い順に並べる（同点は faq_number の小さい順） */
+function rankFaqs(msg: Tokens, index: FaqTokens[], weight: (token: string) => number) {
+  return index
+    .map((f) => ({ faq: f.faq, ...scoreFaq(msg, f, weight) }))
+    .filter((m) => m.questionHits > 0)
+    .sort(compareScores);
 }
 
 /** 質問文が破損の問い合わせのFAQ（複数あれば faq_number の小さいもの）。なければ null（そのときは引き継ぐ） */
@@ -138,20 +203,9 @@ export function findBestFaq(
   message: string,
   faqs: FaqEntry[],
 ): { faq: FaqEntry; score: number } | null {
-  const msg = tokenize(message);
-  let best: { faq: FaqEntry; score: number; questionHits: number } | null = null;
-  for (const faq of faqs) {
-    const { score, questionHits } = scoreFaq(msg, faq);
-    if (questionHits === 0) continue;
-    if (
-      !best ||
-      score > best.score ||
-      (score === best.score && questionHits > best.questionHits)
-    ) {
-      best = { faq, score, questionHits };
-    }
-  }
-  return best && { faq: best.faq, score: best.score };
+  const index = tokenizeFaqs(faqs);
+  const [best] = rankFaqs(tokenize(message), index, tokenWeights(index));
+  return best ? { faq: best.faq, score: best.score } : null;
 }
 
 /** 質問の区切り（句点・疑問符・感嘆符・改行・読点、「それと」「それから」「および」） */
@@ -165,16 +219,13 @@ const MIN_PART_SCORE = 3;
  * 区切った部分の一致が弱い（MIN_PART_SCORE 未満）か、2番目のFAQと同点であいまいなときは、その部分は使わない。
  */
 function findFaqsPerQuestion(message: string, faqs: FaqEntry[]): { faq: FaqEntry; score: number }[] {
+  const index = tokenizeFaqs(faqs);
+  const weight = tokenWeights(index);
   const found: { faq: FaqEntry; score: number }[] = [];
   for (const part of message.split(QUESTION_SEPARATOR)) {
-    const tokens = tokenize(part);
-    const ranked = faqs
-      .map((faq) => ({ faq, ...scoreFaq(tokens, faq) }))
-      .filter((m) => m.questionHits > 0)
-      .sort((a, b) => b.score - a.score || b.questionHits - a.questionHits);
-    const [top, second] = ranked;
+    const [top, second] = rankFaqs(tokenize(part), index, weight);
     if (!top || top.score < MIN_PART_SCORE) continue;
-    if (second && second.score === top.score && second.questionHits === top.questionHits) continue;
+    if (second && compareScores(top, second) === 0) continue;
     if (!found.some((m) => m.faq.faq_number === top.faq.faq_number)) {
       found.push({ faq: top.faq, score: top.score });
     }
@@ -205,7 +256,8 @@ export function triageMessage(message: string, faqs: FaqEntry[]): TriageResult {
         kind: "faq_answer",
         faq: damageFaq,
         faqs: [damageFaq],
-        score: scoreFaq(tokenize(message), damageFaq).score,
+        score: countShared(tokenize(message), tokenize(damageFaq.question)) * 2 +
+          countShared(tokenize(message), tokenize(damageFaq.answer)),
       };
     }
   }
